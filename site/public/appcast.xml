@@ -4,20 +4,16 @@
     <title>Squish</title>
     <link>https://squish.madebyvu.com/appcast.xml</link>
     <item>
-      <title>Squish 1.4.0</title>
-      <pubDate>Fri, 04 Dec 2026 08:48:43 +0000</pubDate>
-      <sparkle:version>7</sparkle:version>
-      <sparkle:shortVersionString>1.4.0</sparkle:shortVersionString>
+      <title>Squish 1.4.1</title>
+      <pubDate>Fri, 04 Dec 2026 10:03:35 +0000</pubDate>
+      <sparkle:version>8</sparkle:version>
+      <sparkle:shortVersionString>1.4.1</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
       <sparkle:fullReleaseNotesLink>https://github.com/vunguyentuan/squish/releases</sparkle:fullReleaseNotesLink>
       <description sparkle:format="markdown"><![CDATA[
-- **Faster.** Squish now uses every core and starts the biggest files first, so large batches finish sooner.
-- **JPEGs optimize much faster**, with exactly the same output as before.
-- **AVIF conversion now uses Apple's own AV1 encoder**: 5–15× faster at the same quality per byte.
-- **WebP conversion is faster**, with the same output.
-- The `squish` command line tool now handles HEIC and AVIF files too.
+- **Maximum effort is much faster for PNGs**: up to 10× less work per image, with the same results.
 ]]></description>
-      <enclosure url="https://github.com/vunguyentuan/squish/releases/download/v1.4.0/Squish.dmg" type="application/octet-stream" sparkle:edSignature="MeIprf5B7V1okkfnCwq//AWejt+qeb3WoLdWG6DT+104IKKT3WNUmdsSnqXUCIDcRxLcHBcH+TKkEpvsejuUDQ==" length="8251463" />
+      <enclosure url="https://github.com/vunguyentuan/squish/releases/download/v1.4.1/Squish.dmg" type="application/octet-stream" sparkle:edSignature="NAJbWq2qESrB72AQK7SUurqaqYDhkt9GMDCw8kIEALSwbzKkihdoTrVSZhdjg5+3TmbTnl2OMr0CmWCDDEwVDg==" length="8251606" />
     </item>
   </channel>
 </rss>
