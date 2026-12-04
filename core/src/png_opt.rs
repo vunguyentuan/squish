@@ -51,6 +51,10 @@ pub fn oxipng_options(settings: &Settings) -> Options {
                 iteration_count: NonZeroU64::new(15).unwrap(),
                 ..Default::default()
             });
+            // Preset 6 turns fast evaluation off, which compresses every filter strategy (ten of
+            // them) with the main deflater: ten full Zopfli runs per image, all started at once so
+            // the timeout never cuts them short. Pick the filter with libdeflate, Zopfli the winner.
+            o.fast_evaluation = true;
             o.timeout = Some(Duration::from_secs(120));
             o
         }
@@ -121,4 +125,27 @@ fn quantize(data: &[u8], settings: &Settings) -> Result<Option<Vec<u8>>, EngineE
         writer.finish().map_err(png_err)?;
     }
     Ok(Some(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::format::Format;
+
+    #[test]
+    fn maximum_effort_runs_zopfli_once() {
+        let settings = Settings {
+            quality: 80,
+            lossless: true,
+            strip_metadata: true,
+            keep_color_profile: true,
+            effort: 2,
+            target: Format::Unknown,
+            max_dimension: 0,
+        };
+        let opts = oxipng_options(&settings);
+        assert!(matches!(opts.deflater, Deflater::Zopfli(_)));
+        // Without fast evaluation oxipng Zopfli-compresses every filter strategy: 10× the work.
+        assert!(opts.fast_evaluation);
+    }
 }
