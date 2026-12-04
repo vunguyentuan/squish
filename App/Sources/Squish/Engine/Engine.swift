@@ -1,7 +1,5 @@
 import CSquishCore
 import Foundation
-import ImageIO
-import UniformTypeIdentifiers
 
 /// Mirrors `SquishFormat` in squish_core.h; video containers (handled by AVFoundation) start at 100.
 nonisolated enum ImageFormat: UInt8, Sendable, CaseIterable {
@@ -35,9 +33,6 @@ nonisolated enum ImageFormat: UInt8, Sendable, CaseIterable {
 
     /// Formats the engine can shrink without changing format.
     var isOptimizable: Bool { [.png, .jpeg, .webp, .svg].contains(self) }
-
-    /// Formats only macOS can decode; the app hands the engine a PNG instead.
-    var needsSystemDecode: Bool { [.heic, .avif].contains(self) }
 
     var isVideo: Bool { self == .mov || self == .mp4 }
 
@@ -128,6 +123,16 @@ nonisolated enum Engine {
         }
     }
 
+    /// `optimize` on a GCD thread. An encode blocks for up to seconds, and with a job per core,
+    /// blocking Swift's cooperative threads (one per core) would stall every other task in the app.
+    static func optimizeInBackground(input: URL, output: URL, options: OptimizeOptions) async -> EngineResult {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: optimize(input: input, output: output, options: options))
+            }
+        }
+    }
+
     static func optimize(input: URL, output: URL, options: OptimizeOptions) -> EngineResult {
         var opts = SquishOptions(
             quality: UInt8(clamping: options.quality),
@@ -173,28 +178,9 @@ nonisolated enum Engine {
         case "CMYK JPEG is kept lossless": String(localized: "CMYK JPEG is kept lossless")
         case "Not an image Squish understands": String(localized: "Not an image Squish understands")
         case "The optimizer crashed on this file": String(localized: "The optimizer crashed on this file")
+        case "macOS couldn't decode this HEIC.": String(localized: "macOS couldn't decode this \(ImageFormat.heic.label).")
+        case "macOS couldn't decode this AVIF.": String(localized: "macOS couldn't decode this \(ImageFormat.avif.label).")
         default: message
         }
-    }
-
-    /// Decodes HEIC/AVIF (or anything ImageIO reads) into an upright, lossless PNG.
-    static func decodeWithImageIO(_ url: URL, to destination: URL) throws -> CGSize {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
-              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        else { throw CocoaError(.fileReadCorruptFile) }
-        let width = props[kCGImagePropertyPixelWidth] as? Int ?? 0
-        let height = props[kCGImagePropertyPixelHeight] as? Int ?? 0
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: max(width, height),
-            kCGImageSourceShouldCacheImmediately: true,
-        ]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              let dest = CGImageDestinationCreateWithURL(destination as CFURL, UTType.png.identifier as CFString, 1, nil)
-        else { throw CocoaError(.fileReadCorruptFile) }
-        CGImageDestinationAddImage(dest, image, nil)
-        guard CGImageDestinationFinalize(dest) else { throw CocoaError(.fileWriteUnknown) }
-        return CGSize(width: image.width, height: image.height)
     }
 }

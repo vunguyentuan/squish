@@ -10,8 +10,9 @@ final class OptimizerStore {
     private(set) var jobs: [ImageJob] = []
 
     private let prefs = Preferences.shared
-    /// Measured on an M4 Pro: throughput peaks around two thirds of the cores (8 of 12).
-    private let maxConcurrent = max(2, ProcessInfo.processInfo.activeProcessorCount * 2 / 3)
+    /// One job per core: measured on an M4 Pro, 12 jobs beat 8 by up to 10% now that AVIF runs in
+    /// ImageIO and WebP's colour conversion is banded across cores.
+    private let maxConcurrent = max(2, ProcessInfo.processInfo.activeProcessorCount)
     private var running = 0
     /// Videos share the hardware encoder, so they run one at a time.
     private var runningVideo = false
@@ -121,11 +122,17 @@ final class OptimizerStore {
     // MARK: Engine pump
 
     private func pump() {
-        while running < maxConcurrent,
-              let job = jobs.last(where: { $0.state == .queued && !($0.inputFormat.isVideo && runningVideo) }) {
+        while running < maxConcurrent, let job = nextJob() {
             start(job)
         }
         updateDockBadge()
+    }
+
+    /// The largest queued image first, so a batch doesn't end waiting on one big file while
+    /// the other cores sit idle. Videos only go one at a time (they share the hardware encoder).
+    private func nextJob() -> ImageJob? {
+        jobs.filter { $0.state == .queued && !($0.inputFormat.isVideo && runningVideo) }
+            .max { $0.originalSize < $1.originalSize }
     }
 
     private func start(_ job: ImageJob) {

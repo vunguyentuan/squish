@@ -3,15 +3,17 @@
 //! Every entry point is panic-safe: codec failures come back as status codes, never aborts.
 
 mod anim;
-mod avif;
 pub mod cli;
 mod decode;
 mod engine;
 mod exif;
 mod format;
+mod imageio;
 mod jpeg;
+mod jpeg_scans;
 mod png_opt;
 mod resize;
+mod sharpyuv;
 mod svg;
 mod webp_opt;
 
@@ -257,7 +259,7 @@ pub unsafe extern "C" fn squish_detect_format(path: *const c_char) -> u8 {
 /// Static, NUL-terminated description of the bundled codecs.
 #[unsafe(no_mangle)]
 pub extern "C" fn squish_engine_info() -> *const c_char {
-    c"oxipng 10 · libimagequant 4 · mozjpeg 4 · libwebp · rav1e (ravif) · OXVG · fast_image_resize".as_ptr()
+    c"oxipng 10 · libimagequant 4 · mozjpeg 4 · libwebp · ImageIO AVIF/HEIC · OXVG · fast_image_resize".as_ptr()
 }
 
 /// Static, NUL-terminated engine version.

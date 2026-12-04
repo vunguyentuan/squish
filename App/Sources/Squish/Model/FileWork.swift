@@ -59,23 +59,10 @@ nonisolated enum FileWork {
         var scratch: [URL] = []
         defer { scratch.forEach { try? fm.removeItem(at: $0) } }
 
-        // ImageIO decodes what the engine can't (HEIC, AVIF); the engine gets a lossless PNG.
-        var engineInput = source
-        if order.inputFormat.needsSystemDecode {
-            let png = fm.temporaryDirectory.appending(path: "squish-\(UUID().uuidString).png")
-            scratch.append(png)
-            do {
-                _ = try Engine.decodeWithImageIO(source, to: png)
-            } catch {
-                return WorkOutcome(kind: .failed(String(localized: "macOS couldn't decode this \(order.inputFormat.label).")))
-            }
-            engineInput = png
-        }
-
         let place = placement(for: order, ext: converting ? target.fileExtension : source.pathExtension, converting: converting)
         if place.replacing { scratch.append(place.destination) }
 
-        let result = Engine.optimize(input: engineInput, output: place.destination, options: order.options)
+        let result = await Engine.optimizeInBackground(input: source, output: place.destination, options: order.options)
         var outcome = WorkOutcome(
             kind: .alreadyOptimal,
             outputFormat: result.outputFormat == .unknown ? target : result.outputFormat,

@@ -1,7 +1,7 @@
 //! Format dispatch and the "never make a file bigger" rule.
 
 use crate::format::{self, Format};
-use crate::{anim, avif, decode, jpeg, png_opt, resize, svg, webp_opt};
+use crate::{anim, decode, imageio, jpeg, png_opt, resize, svg, webp_opt};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
@@ -46,7 +46,7 @@ pub struct Outcome {
 pub fn optimize(input: &[u8], settings: &Settings) -> Result<Outcome, EngineError> {
     let input_format = format::detect(input);
     let (width, height) = match input_format {
-        Format::Svg | Format::Unknown | Format::Heic | Format::Avif => (0, 0),
+        Format::Svg | Format::Unknown | Format::Heic | Format::Avif => (0, 0), // sized after decoding
         _ => decode::dimensions(input).unwrap_or((0, 0)),
     };
     if input_format == Format::Gif && is_animated_gif(input) {
@@ -56,13 +56,12 @@ pub fn optimize(input: &[u8], settings: &Settings) -> Result<Outcome, EngineErro
     let converting = target != input_format;
     // Animations would lose every frame but the first, so they keep their size.
     let animated = format::is_animated_png(input) || format::is_animated_webp(input);
-    let resize_to = (!animated && is_encodable(target))
-        .then(|| resize::fit(width, height, settings.max_dimension))
-        .flatten();
+    let can_resize = !animated && is_encodable(target);
+    // The longest edge doesn't change with EXIF rotation, so the raw size decides whether to resize.
+    let resizing = can_resize && resize::fit(width, height, settings.max_dimension).is_some();
 
-    let (encoded, output_format, (width, height)) = if converting || resize_to.is_some() {
-        if matches!(input_format, Format::Svg | Format::Heic | Format::Avif | Format::Unknown) {
-            // HEIC/AVIF are decoded by the app (ImageIO) and handed over as PNG.
+    let (encoded, output_format, (width, height)) = if converting || resizing {
+        if matches!(input_format, Format::Svg | Format::Unknown) {
             return Err(EngineError::Unsupported(format!(
                 "Can't convert {} to {}",
                 input_format.name(),
@@ -70,7 +69,9 @@ pub fn optimize(input: &[u8], settings: &Settings) -> Result<Outcome, EngineErro
             )));
         }
         let mut raster = decode::decode(input)?;
-        if let Some((w, h)) = resize_to {
+        // The target size comes from the upright pixels (HEIC/AVIF only have a size once decoded).
+        let fit = resize::fit(raster.image.width(), raster.image.height(), settings.max_dimension);
+        if let Some((w, h)) = fit.filter(|_| can_resize) {
             raster.image = resize::downscale(&raster.image, w, h)?;
         }
         let size = (raster.image.width(), raster.image.height());
@@ -93,7 +94,7 @@ pub fn optimize(input: &[u8], settings: &Settings) -> Result<Outcome, EngineErro
     };
 
     // A resized or converted file is what was asked for, even in the rare case it grew.
-    let reshaped = converting || resize_to.is_some();
+    let reshaped = converting || resizing;
     let note = (reshaped && encoded.len() >= input.len()).then(|| {
         if converting { "Converted file is larger than the original" } else { "Resized file is larger than the original" }.to_string()
     });
@@ -108,7 +109,11 @@ fn is_encodable(format: Format) -> bool {
 fn encode_raster(raster: &decode::Raster, target: Format, settings: &Settings) -> Result<Vec<u8>, EngineError> {
     match target {
         Format::WebP => webp_opt::encode(&raster.image, settings.lossless, settings),
-        Format::Avif => avif::encode(&raster.image, settings),
+        Format::Avif => imageio::encode_avif(
+            &raster.image,
+            raster.icc.as_deref().filter(|_| settings.keep_color_profile || !settings.strip_metadata),
+            if settings.lossless { 100 } else { settings.quality },
+        ),
         Format::Jpeg => jpeg::encode(&raster.image, raster.icc.as_deref(), settings),
         Format::Png => {
             let mut png = Vec::new();
@@ -201,6 +206,32 @@ mod tests {
         let input = encoded(120, 80, ImageFormat::Png);
         let outcome = optimize(&input, &Settings { max_dimension: 2560, ..settings() }).unwrap();
         assert_eq!((outcome.width, outcome.height), (120, 80));
+    }
+
+    #[test]
+    fn converts_imageio_sources_with_resize() {
+        let image = DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(RgbaImage::from_fn(300, 200, |x, y| {
+            Rgba([(x % 256) as u8, (y % 256) as u8, 90, 255])
+        })).to_rgb8());
+        let avif = crate::imageio::encode_avif(&image, None, 80).unwrap();
+        let settings = Settings { target: Format::WebP, max_dimension: 150, ..settings() };
+        let outcome = optimize(&avif, &settings).unwrap();
+        assert_eq!((outcome.input_format, outcome.output_format), (Format::Avif, Format::WebP));
+        assert_eq!((outcome.width, outcome.height), (150, 100));
+    }
+
+    #[test]
+    fn resizes_rotated_photos_upright() {
+        // A 400×200 JPEG tagged "rotate 90°" is a 200×400 picture.
+        let jpeg = encoded(400, 200, ImageFormat::Jpeg);
+        let app1 = crate::exif::minimal_orientation_app1(6);
+        let mut tagged = jpeg[..2].to_vec();
+        tagged.extend_from_slice(&[0xFF, 0xE1]);
+        tagged.extend_from_slice(&((app1.len() + 2) as u16).to_be_bytes());
+        tagged.extend_from_slice(&app1);
+        tagged.extend_from_slice(&jpeg[2..]);
+        let outcome = optimize(&tagged, &Settings { target: Format::WebP, max_dimension: 100, ..settings() }).unwrap();
+        assert_eq!((outcome.width, outcome.height), (50, 100));
     }
 
     #[test]

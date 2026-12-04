@@ -1,6 +1,6 @@
 //! `squish`: the Squish engine on the command line.
 //!
-//! Images only; HEIC/AVIF decoding and video re-encoding live in the macOS app. The app binary
+//! Images only (HEIC/AVIF are decoded with ImageIO); video re-encoding lives in the macOS app. The app binary
 //! doubles as this tool when it is run as `squish` (see `squish_cli_main`), so the engine ships once.
 
 use std::ffi::{CStr, c_char, c_int};
@@ -36,7 +36,7 @@ Options:
   -V, --version            Show the engine version
 ";
 
-const EXTENSIONS: [&str; 10] = ["png", "jpg", "jpeg", "jpe", "webp", "svg", "gif", "tif", "tiff", "bmp"];
+const EXTENSIONS: [&str; 13] = ["png", "jpg", "jpeg", "jpe", "webp", "svg", "gif", "tif", "tiff", "bmp", "heic", "heif", "avif"];
 
 struct Config {
     options: SquishOptions,
@@ -74,7 +74,9 @@ pub fn run(args: impl IntoIterator<Item = String>) -> i32 {
         }
     };
 
-    let files = collect(&config.inputs, &config.suffix);
+    let mut files = collect(&config.inputs, &config.suffix);
+    // Biggest first, so the batch doesn't end waiting on one large file while other cores idle.
+    files.sort_by_cached_key(|f| std::cmp::Reverse(std::fs::metadata(f).map_or(0, |m| m.len())));
     if files.is_empty() {
         eprintln!("squish: no images found");
         return 2;
@@ -133,7 +135,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Option<Config>, Strin
         suffix: "-squished".into(),
         dry_run: false,
         json: false,
-        jobs: std::thread::available_parallelism().map_or(4, |n| (n.get() * 2 / 3).max(2)),
+        jobs: std::thread::available_parallelism().map_or(4, |n| n.get()),
         inputs: Vec::new(),
     };
     while let Some(arg) = args.next() {

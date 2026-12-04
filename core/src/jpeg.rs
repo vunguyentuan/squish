@@ -1,7 +1,8 @@
 //! JPEG: mozjpeg in two flavours.
 //!
 //! * Lossless: jpegtran-style DCT coefficient transcode with optimized Huffman
-//!   tables and mozjpeg's progressive scan search. Pixels are untouched.
+//!   tables and mozjpeg's progressive scan search (run on every core, see
+//!   `jpeg_scans`). Pixels are untouched.
 //! * Lossy: decode and re-encode with trellis quantization. The lossless
 //!   transcode is always computed too, and the smaller of the two wins.
 
@@ -15,7 +16,7 @@ use mozjpeg::{ColorSpace, Compress, Decompress, Marker, ScanMode};
 use mozjpeg_sys as ffi;
 
 use crate::engine::{EngineError, Settings};
-use crate::exif;
+use crate::{exif, jpeg_scans};
 
 const APP0: u8 = 0xE0;
 const APP1: u8 = 0xE1;
@@ -151,7 +152,28 @@ fn icc_markers(icc: &[u8]) -> Vec<(u8, Vec<u8>)> {
         .collect()
 }
 
+/// mozjpeg with trellis quantization and its progressive scan search. The search runs in
+/// parallel (`jpeg_scans`): mozjpeg first quantizes without it, then the scans are chosen from
+/// those coefficients exactly as mozjpeg would, so the file is the same byte for byte.
 fn compress(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    color_space: ColorSpace,
+    markers: &[(u8, Vec<u8>)],
+    settings: &Settings,
+) -> Result<Vec<u8>, EngineError> {
+    let coefs = jpeg_scans::quantize(pixels, width, height, color_space, settings.quality, settings.quality >= 90)?;
+    if !jpeg_scans::supported(&coefs) {
+        return mozjpeg_compress(pixels, width, height, color_space, markers, settings);
+    }
+    let markers: Vec<(u8, &[u8])> = markers.iter().map(|(m, d)| (*m, d.as_slice())).collect();
+    jpeg_scans::encode_progressive(&coefs, &markers)
+}
+
+/// mozjpeg's own encode with its single-threaded scan search: the fallback, and the reference
+/// the parallel search is tested against.
+fn mozjpeg_compress(
     pixels: &[u8],
     width: usize,
     height: usize,
@@ -162,10 +184,11 @@ fn compress(
     let io = |e: std::io::Error| EngineError::Encode(format!("mozjpeg: {e}"));
     let mut comp = Compress::new(color_space);
     comp.set_size(width, height);
-    comp.set_quality(settings.quality.clamp(1, 100) as f32);
-    comp.set_progressive_mode();
+    // This resets every setting to the defaults (quality 75 included), so it goes first.
     comp.set_scan_optimization_mode(ScanMode::AllComponentsTogether);
+    comp.set_quality(settings.quality.clamp(1, 100) as f32);
     comp.set_optimize_scans(true);
+    comp.set_progressive_mode();
     comp.set_optimize_coding(true);
     if color_space != ColorSpace::JCS_GRAYSCALE {
         // Full-resolution chroma above q90 keeps red text and fine colour edges crisp.
@@ -212,6 +235,23 @@ impl Drop for Transcoder {
 }
 
 fn transcode_lossless(data: &[u8], settings: &Settings) -> Result<Vec<u8>, EngineError> {
+    let policy = MarkerPolicy::new(settings);
+    let coefs = jpeg_scans::Coefficients::read(data, true)?;
+    if !jpeg_scans::supported(&coefs) {
+        return mozjpeg_transcode(data, settings);
+    }
+    let saved = coefs.markers();
+    let orientation = policy.orientation_marker(saved.iter().copied());
+    let mut markers: Vec<(u8, &[u8])> = saved.into_iter().filter(|(m, d)| policy.keeps(*m, d)).collect();
+    if let Some(app1) = &orientation {
+        markers.push((APP1, app1));
+    }
+    jpeg_scans::encode_progressive(&coefs, &markers)
+}
+
+/// mozjpeg's own transcode with its single-threaded scan search, for colour spaces it
+/// doesn't search (RGB, CMYK) and as the reference the parallel search is tested against.
+fn mozjpeg_transcode(data: &[u8], settings: &Settings) -> Result<Vec<u8>, EngineError> {
     let policy = MarkerPolicy::new(settings);
     unsafe {
         let mut t = Transcoder {
@@ -274,7 +314,7 @@ fn transcode_lossless(data: &[u8], settings: &Settings) -> Result<Vec<u8>, Engin
 }
 
 /// Runs libjpeg code, turning its unwinding fatal errors into `EngineError`s.
-fn guarded<T>(f: impl FnOnce() -> Result<T, EngineError>) -> Result<T, EngineError> {
+pub(crate) fn guarded<T>(f: impl FnOnce() -> Result<T, EngineError>) -> Result<T, EngineError> {
     match panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
         Err(payload) => {
@@ -288,7 +328,7 @@ fn guarded<T>(f: impl FnOnce() -> Result<T, EngineError>) -> Result<T, EngineErr
     }
 }
 
-unsafe extern "C-unwind" fn unwind_error_exit(cinfo: &mut ffi::jpeg_common_struct) {
+pub(crate) unsafe extern "C-unwind" fn unwind_error_exit(cinfo: &mut ffi::jpeg_common_struct) {
     let mut message = String::from("libjpeg: ");
     unsafe {
         if let Some(err) = cinfo.err.as_ref()
@@ -308,7 +348,7 @@ unsafe extern "C-unwind" fn unwind_error_exit(cinfo: &mut ffi::jpeg_common_struc
     panic::resume_unwind(Box::new(message));
 }
 
-unsafe extern "C-unwind" fn silence_message(_cinfo: &mut ffi::jpeg_common_struct, _level: c_int) {}
+pub(crate) unsafe extern "C-unwind" fn silence_message(_cinfo: &mut ffi::jpeg_common_struct, _level: c_int) {}
 
 #[cfg(test)]
 mod tests {
@@ -369,5 +409,47 @@ mod tests {
             let pos = out.windows(6).position(|w| w == b"Exif\0\0").expect("EXIF kept");
             assert_eq!(exif::orientation(&out[pos..]), Some(6));
         }
+    }
+
+    /// A photo-like test image: smooth gradients, edges and noise, so the scan search has real
+    /// choices to make.
+    fn photo(width: u32, height: u32, seed: u32) -> image::RgbImage {
+        let mut state = seed.wrapping_mul(2_654_435_761).max(1);
+        image::RgbImage::from_fn(width, height, |x, y| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let noise = (state % 24) as i32 - 12;
+            let edge = if (x / 37 + y / 23) % 3 == 0 { 60 } else { 0 };
+            let c = |v: i32| (v + noise).clamp(0, 255) as u8;
+            image::Rgb([c((x * 255 / width) as i32 + edge), c((y * 200 / height) as i32), c(((x + y) % 97) as i32 * 2 + edge / 2)])
+        })
+    }
+
+    #[test]
+    fn parallel_scan_search_matches_mozjpeg() {
+        let icc = icc_markers(&vec![7u8; 3000]);
+        for (w, h) in [(1, 1), (17, 9), (640, 427)] {
+            let rgb = photo(w, h, w + h);
+            let gray = image::DynamicImage::ImageRgb8(rgb.clone()).to_luma8();
+            for quality in [40, 80, 95] {
+                let s = Settings { quality, ..settings(false) };
+                for (pixels, space) in [(rgb.as_raw(), ColorSpace::JCS_RGB), (gray.as_raw(), ColorSpace::JCS_GRAYSCALE)] {
+                    let (w, h) = (w as usize, h as usize);
+                    let ours = compress(pixels, w, h, space, &icc, &s).unwrap();
+                    let reference = mozjpeg_compress(pixels, w, h, space, &icc, &s).unwrap();
+                    assert!(ours == reference, "lossy {w}x{h} q{quality} {space:?}");
+                    let kept = Settings { strip_metadata: false, ..settings(true) };
+                    assert!(transcode_lossless(&reference, &kept).unwrap() == mozjpeg_transcode(&reference, &kept).unwrap(), "lossless {w}x{h} q{quality} {space:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_quality_changes_the_output() {
+        let img = photo(320, 240, 3);
+        let size = |quality| compress(img.as_raw(), 320, 240, ColorSpace::JCS_RGB, &[], &Settings { quality, ..settings(false) }).unwrap().len();
+        assert!(size(40) < size(60) && size(60) < size(80));
     }
 }

@@ -27,11 +27,11 @@ Requires macOS 26+, Xcode 26+, Rust (Homebrew or rustup).
 | JPEG | mozjpeg trellis re-encode, *and* lossless transcode — smaller wins | jpegtran-style DCT transcode + progressive scan search (pixel-identical) |
 | WebP | libwebp method 6, sharp YUV | VP8L re-encode for lossless sources |
 | SVG | OXVG (Rust port of SVGO) | — |
-| → WebP / AVIF / JPEG | conversion from PNG, JPEG, TIFF, BMP, GIF, HEIC*, AVIF* | |
+| → WebP / AVIF / JPEG | conversion from PNG, JPEG, TIFF, BMP, GIF, HEIC*, AVIF*; AVIF is encoded by Apple's AV1 encoder (ImageIO) | |
 | Animated GIF → WebP | libwebp WebPAnimEncoder, per-frame lossy/lossless mix | lossless WebP frames |
 | Resize | fast_image_resize (Lanczos3, SIMD, alpha-aware) to a maximum edge, in any of the above | |
 
-\* HEIC/AVIF are decoded by ImageIO in the app and handed to the engine as PNG.
+\* HEIC/AVIF are decoded by ImageIO (through its C API) inside the engine.
 
 Rules: a file is never made bigger (the original is left untouched), photo orientation
 survives metadata stripping, ICC profiles are kept by default. Resizing and conversion always
@@ -51,7 +51,7 @@ squish -f webp -q 75 *.png           # convert
 squish -n --json shots/ | jq …       # dry run, one JSON object per file
 ```
 
-Images only (PNG, JPEG, WebP, SVG, GIF, TIFF, BMP): HEIC/AVIF decoding and video live in the app.
+Images only (PNG, JPEG, WebP, SVG, GIF, TIFF, BMP, HEIC, AVIF): video lives in the app.
 Exit code 1 if any file failed, 2 for usage errors.
 
 ## Video (`App/Sources/Squish/Engine/VideoWork.swift`, AVFoundation)
@@ -114,4 +114,4 @@ The landing page lives in `site/` (Cloudflare Workers static assets: `cd site &&
 ## License
 
 Squish is free software under the [GNU GPL v3.0](LICENSE). It links libimagequant (GPL-3.0),
-mozjpeg (IJG/BSD), libwebp (BSD), rav1e (BSD-2-Clause), oxipng (MIT) and OXVG (MIT).
+mozjpeg (IJG/BSD), libwebp (BSD), oxipng (MIT) and OXVG (MIT).

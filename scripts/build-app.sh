@@ -8,7 +8,7 @@ APP="$ROOT/build/Squish.app"
 export MACOSX_DEPLOYMENT_TARGET=26.0
 
 echo "▸ Building Rust engine"
-cargo build --release --manifest-path "$ROOT/core/Cargo.toml"
+(cd "$ROOT" && cargo build --release --manifest-path core/Cargo.toml)  # picks up .cargo/config.toml
 
 echo "▸ Building SwiftUI app ($CONFIG)"
 # The compiler also writes the App Intents' compile-time values, which Xcode would normally

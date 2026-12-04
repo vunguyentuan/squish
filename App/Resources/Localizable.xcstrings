@@ -1241,6 +1241,46 @@
         }
       }
     },
+    "Apple's AV1 encoder (ImageIO)": {
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apples AV1-Encoder (ImageIO)"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Codificador AV1 de Apple (ImageIO)"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Encodeur AV1 d’Apple (ImageIO)"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AppleのAV1エンコーダ（ImageIO）"
+          }
+        },
+        "vi": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Bộ mã hóa AV1 của Apple (ImageIO)"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Apple 的 AV1 编码器（ImageIO）"
+          }
+        }
+      }
+    },
     "As in Settings": {
       "localizations": {
         "de": {
@@ -2927,42 +2967,42 @@
         }
       }
     },
-    "Engine written in Rust. Includes libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), rav1e (BSD-2), oxipng (MIT), OXVG (MIT).": {
+    "Engine written in Rust. Includes libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), oxipng (MIT), OXVG (MIT).": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Engine in Rust geschrieben. Enthält libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), rav1e (BSD-2), oxipng (MIT), OXVG (MIT)."
+            "value": "Engine in Rust geschrieben. Enthält libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), oxipng (MIT), OXVG (MIT)."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Motor escrito en Rust. Incluye libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), rav1e (BSD-2), oxipng (MIT), OXVG (MIT)."
+            "value": "Motor escrito en Rust. Incluye libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), oxipng (MIT), OXVG (MIT)."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Moteur écrit en Rust. Comprend libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), rav1e (BSD-2), oxipng (MIT), OXVG (MIT)."
+            "value": "Moteur écrit en Rust. Comprend libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), oxipng (MIT), OXVG (MIT)."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "エンジンはRustで記述されています。libimagequant（GPL-3.0）、mozjpeg（BSD/IJG）、libwebp（BSD）、rav1e（BSD-2）、oxipng（MIT）、OXVG（MIT）を含みます。"
+            "value": "エンジンはRustで記述されています。libimagequant（GPL-3.0）、mozjpeg（BSD/IJG）、libwebp（BSD）、oxipng（MIT）、OXVG（MIT）を含みます。"
           }
         },
         "vi": {
           "stringUnit": {
             "state": "translated",
-            "value": "Bộ máy được viết bằng Rust. Bao gồm libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), rav1e (BSD-2), oxipng (MIT), OXVG (MIT)."
+            "value": "Bộ máy được viết bằng Rust. Bao gồm libimagequant (GPL-3.0), mozjpeg (BSD/IJG), libwebp (BSD), oxipng (MIT), OXVG (MIT)."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "引擎使用 Rust 编写。包含 libimagequant（GPL-3.0）、mozjpeg（BSD/IJG）、libwebp（BSD）、rav1e（BSD-2）、oxipng（MIT）、OXVG（MIT）。"
+            "value": "引擎使用 Rust 编写。包含 libimagequant（GPL-3.0）、mozjpeg（BSD/IJG）、libwebp（BSD）、oxipng（MIT）、OXVG（MIT）。"
           }
         }
       }
@@ -8522,46 +8562,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "mozjpeg trellis 重新编码，或 jpegtran 式无损转码——取两者中较小者"
-          }
-        }
-      }
-    },
-    "rav1e AV1 encoder via ravif": {
-      "localizations": {
-        "de": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "rav1e-AV1-Encoder über ravif"
-          }
-        },
-        "es": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Codificador AV1 rav1e mediante ravif"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Encodeur AV1 rav1e via ravif"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "ravif経由のrav1e AV1エンコーダ"
-          }
-        },
-        "vi": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bộ mã hóa AV1 rav1e qua ravif"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "通过 ravif 使用 rav1e AV1 编码器"
           }
         }
       }

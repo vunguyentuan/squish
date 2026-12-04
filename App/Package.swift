@@ -24,6 +24,9 @@ let package = Package(
                 .unsafeFlags(["-L", coreLibDir, "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
                 .linkedLibrary("squish_core"),
                 .linkedLibrary("iconv"),
+                // The engine decodes HEIC/AVIF and encodes AVIF with ImageIO's C API.
+                .linkedFramework("ImageIO"),
+                .linkedFramework("CoreGraphics"),
             ]
         ),
         .testTarget(

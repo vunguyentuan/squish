@@ -464,6 +464,7 @@ dependencies = [
  "document-features",
  "image",
  "num-traits",
+ "rayon",
  "thiserror",
 ]
 
@@ -1049,8 +1050,6 @@ dependencies = [
 [[package]]
 name = "mozjpeg-sys"
 version = "2.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f0dc668bf9bf888c88e2fb1ab16a406d2c380f1d082b20d51dd540ab2aa70c1"
 dependencies = [
  "cc",
  "dunce",
@@ -1673,7 +1672,6 @@ dependencies = [
  "av1-grain",
  "bitstream-io",
  "built",
- "cc",
  "cfg-if",
  "interpolate_name",
  "itertools 0.14.0",
@@ -1681,7 +1679,6 @@ dependencies = [
  "libfuzzer-sys",
  "log",
  "maybe-rayon",
- "nasm-rs",
  "new_debug_unreachable",
  "noop_proc_macro",
  "num-derive",
@@ -1974,7 +1971,6 @@ dependencies = [
  "fast_image_resize",
  "image",
  "imagequant",
- "imgref",
  "libc",
  "libwebp-sys",
  "mozjpeg",
@@ -1983,8 +1979,7 @@ dependencies = [
  "oxvg_ast",
  "oxvg_optimiser",
  "png",
- "ravif",
- "rgb",
+ "rayon",
  "roxmltree",
  "webp",
 ]
