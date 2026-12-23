@@ -1230,3 +1230,22 @@ int32_t squish_b_jpeg_compress_fallback(
     *out_len = (uint64_t)blen;
     return rc;
 }
+
+// ============================================================================
+// C-string ownership helpers for SquishResult.message + CLI trampoline
+// ============================================================================
+
+uint64_t squish_b_cstr_dup(const uint8_t *bytes, size_t len) {
+    if (len == 0 || !bytes) return 0;
+    char *s = (char *)malloc(len + 1);
+    if (!s) return 0;
+    for (size_t i = 0; i < len; i++) {
+        s[i] = bytes[i] == 0 ? ' ' : (char)bytes[i];
+    }
+    s[len] = '\0';
+    return (uint64_t)(uintptr_t)s;
+}
+
+void squish_b_cstr_free(uint64_t ptr) {
+    if (ptr) free((void *)(uintptr_t)ptr);
+}

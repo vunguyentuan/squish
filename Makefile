@@ -6,11 +6,11 @@ app:            ## Build build/Squish.app (release)
 run: app        ## Build and launch
 	open build/Squish.app
 
-core:           ## Build only the Rust engine (and the standalone squish CLI)
-	MACOSX_DEPLOYMENT_TARGET=26.0 cargo build --release --manifest-path core/Cargo.toml
+core: blood-dylib ## Build the Blood engine shared library
 
-test: core      ## Run engine and app tests
-	cargo test --release --manifest-path core/Cargo.toml
+test: blood-dylib ## Run engine (Blood) and app (Swift Testing) tests
+	blood check core-blood app-blood
+	blood test core-blood app-blood
 	set -o pipefail; swift test --package-path App 2>&1 | { grep -v "was built for newer 'macOS' version" || true; }
 
 install: app    ## Copy to /Applications (enables Services + Launch at Login)

@@ -4,16 +4,17 @@
     <title>Squish</title>
     <link>https://squish.madebyvu.com/appcast.xml</link>
     <item>
-      <title>Squish 1.4.1</title>
-      <pubDate>Fri, 04 Dec 2026 10:03:35 +0000</pubDate>
-      <sparkle:version>8</sparkle:version>
-      <sparkle:shortVersionString>1.4.1</sparkle:shortVersionString>
+      <title>Squish 1.5.0</title>
+      <pubDate>Wed, 23 Dec 2026 05:03:57 +0000</pubDate>
+      <sparkle:version>9</sparkle:version>
+      <sparkle:shortVersionString>1.5.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>26.0</sparkle:minimumSystemVersion>
       <sparkle:fullReleaseNotesLink>https://github.com/vunguyentuan/squish/releases</sparkle:fullReleaseNotesLink>
       <description sparkle:format="markdown"><![CDATA[
-- **Maximum effort is much faster for PNGs**: up to 10× less work per image, with the same results.
+- **New Blood engine & CLI (`core-blood/`)**: pure-Blood format detection, EXIF handling, SharpYUV, SVG minification, PNG optimization (adaptive filters + palette quantization with PSNR quality gate), `pkg/image` decode/resize, parallel worker pool, and drop-in C ABI library (`libsquish_core.dylib`), built 16×–40× faster with a 6.8× smaller CLI binary and 1.33× faster geo-mean throughput.
+- **New native Blood macOS app (`app-blood/`)**: GPU-rendered desktop UI built with `pkg/ui`, `pkg/ui/app`, and `pkg/ui/desktop`, wired directly to `core-blood` with presets, format/effort/quality/resize controls, file picker, Finder reveal, lifetime stats, and CSV export.
 ]]></description>
-      <enclosure url="https://github.com/vunguyentuan/squish/releases/download/v1.4.1/Squish.dmg" type="application/octet-stream" sparkle:edSignature="NAJbWq2qESrB72AQK7SUurqaqYDhkt9GMDCw8kIEALSwbzKkihdoTrVSZhdjg5+3TmbTnl2OMr0CmWCDDEwVDg==" length="8251606" />
+      <enclosure url="https://github.com/vunguyentuan/squish/releases/download/v1.5.0/Squish.dmg" type="application/octet-stream" sparkle:edSignature="8jFRyKkcr6oseIMMLZ1g511D5HEPll/xRN4/A1kLBmYPqfBeEfT+9WHCuAd5ApNBF8sFrrz7F07s1+zXU7ICBg==" length="3906584" />
     </item>
   </channel>
 </rss>

@@ -150,6 +150,8 @@ pub shareable extern service SquishSys {
     ) -> i32 = "squish_b_jpeg_compress_fallback"
 
     fn cpu_count() -> u32 = "squish_cpu_count"
+    fn cstr_dup(bytes: [u8]) -> u64 = "squish_b_cstr_dup"
+    fn cstr_free(ptr: u64) = "squish_b_cstr_free"
 }
 
 /// Copies a C buffer identified by `(tok, len)` into a Blood `Vec<u8>` and frees `tok`.

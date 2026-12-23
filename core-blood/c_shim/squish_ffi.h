@@ -224,6 +224,10 @@ int32_t squish_b_jpeg_compress_fallback(
 // Helper: atomic rename / write file (not needed since Blood has std.sys.Fs, kept minimal).
 uint32_t squish_cpu_count(void);
 
+// C-string allocation helpers for SquishResult.message.
+uint64_t squish_b_cstr_dup(const uint8_t *bytes, size_t len);
+void squish_b_cstr_free(uint64_t ptr);
+
 #ifdef __cplusplus
 }
 #endif

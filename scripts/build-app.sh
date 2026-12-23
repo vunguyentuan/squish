@@ -7,8 +7,10 @@ CONFIG="${1:-release}"
 APP="$ROOT/build/Squish.app"
 export MACOSX_DEPLOYMENT_TARGET=26.0
 
-echo "▸ Building Rust engine"
-(cd "$ROOT" && cargo build --release --manifest-path core/Cargo.toml)  # picks up .cargo/config.toml
+echo "▸ Building Blood engine"
+export PATH="$HOME/.blood/bin:$PATH"
+(cd "$ROOT" && ./core-blood/c_shim/build_mozjpeg.sh && blood build core-blood --emit cdylib --emit-header core-blood/build/squish_core_blood.h -o core-blood/build/libsquish_core.dylib)
+install_name_tool -id @rpath/libsquish_core.dylib "$ROOT/core-blood/build/libsquish_core.dylib"
 
 echo "▸ Building SwiftUI app ($CONFIG)"
 # The compiler also writes the App Intents' compile-time values, which Xcode would normally
@@ -34,6 +36,10 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Squish"
 mkdir -p "$APP/Contents/Frameworks"
 ditto "$(dirname "$BIN")/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+cp "$ROOT/core-blood/build/libsquish_core.dylib" "$APP/Contents/Frameworks/libsquish_core.dylib"
+# Remove the dev build-tree rpath from the shipped binary so it always loads the bundled framework copy.
+install_name_tool -delete_rpath "$ROOT/App/../core-blood/build" "$APP/Contents/MacOS/Squish" 2>/dev/null || true
+install_name_tool -delete_rpath "$ROOT/core-blood/build" "$APP/Contents/MacOS/Squish" 2>/dev/null || true
 cp "$ROOT/App/Resources/Info.plist" "$APP/Contents/Info.plist"
 
 ICON_CACHE="$ROOT/build/AppIcon.icns"

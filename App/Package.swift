@@ -1,8 +1,8 @@
 // swift-tools-version: 6.2
 import PackageDescription
 
-// The Rust engine is built by `make core` into ../core/target/release/libsquish_core.a.
-let coreLibDir = Context.packageDirectory + "/../core/target/release"
+// The Blood engine is built by `make blood-dylib` into ../core-blood/build/libsquish_core.dylib.
+let coreLibDir = Context.packageDirectory + "/../core-blood/build"
 
 let package = Package(
     name: "Squish",
@@ -21,9 +21,8 @@ let package = Package(
                 .enableUpcomingFeature("NonisolatedNonsendingByDefault"),
             ],
             linkerSettings: [
-                .unsafeFlags(["-L", coreLibDir, "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks"]),
+                .unsafeFlags(["-L", coreLibDir, "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks", "-Xlinker", "-rpath", "-Xlinker", coreLibDir]),
                 .linkedLibrary("squish_core"),
-                .linkedLibrary("iconv"),
                 // The engine decodes HEIC/AVIF and encodes AVIF with ImageIO's C API.
                 .linkedFramework("ImageIO"),
                 .linkedFramework("CoreGraphics"),

@@ -47,6 +47,13 @@ pub fn c_optimize_file(
     let r = provide { std.sys.SystemFs, std.tasks.PoolTasks, SquishSys } {
         optimize_file(inp, outp, options)
     }
+    let msg_ptr: u64 = match r.message {
+        .Some(m) => {
+            let b: [u8] = m
+            provide { SquishSys } { SquishSys.cstr_dup(b) }
+        },
+        .None => 0,
+    }
     SquishResult {
         status: r.status,
         input_format: r.input_format.to_u8(),
@@ -56,13 +63,43 @@ pub fn c_optimize_file(
         original_size: r.original_size,
         optimized_size: r.optimized_size,
         elapsed_ms: r.elapsed_ms,
-        message: 0,
+        message: msg_ptr,
     }
 }
 
 @export("squish_result_free")
 pub fn c_result_free(mut result: SquishResult) {
-    result.message = 0
+    if result.message != 0 {
+        provide { SquishSys } { SquishSys.cstr_free(result.message) }
+        result.message = 0
+    }
+}
+
+@export("squish_cli_run_packed")
+pub fn c_cli_run_packed(packed: [u8]) -> i32 {
+    let args: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..packed.len() {
+        if packed[i] == 0 {
+            if i > start {
+                let buf: Vec<u8> = Vec.with_capacity(i - start)
+                buf.push_bytes(packed[start..i])
+                let s = std.text.from_utf8(buf) catch { _ => "" }
+                args.push(s)
+            }
+            start = i + 1
+        }
+    }
+    if packed.len() > start {
+        let buf: Vec<u8> = Vec.with_capacity(packed.len() - start)
+        buf.push_bytes(packed[start..packed.len()])
+        let s = std.text.from_utf8(buf) catch { _ => "" }
+        args.push(s)
+    }
+    let code = provide { std.sys.Host, std.tasks.PoolTasks, SquishSys } {
+        cli_run(args.view_of())
+    }
+    code.to_i32()
 }
 
 @export("squish_engine_info")
