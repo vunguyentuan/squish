@@ -1,0 +1,12 @@
+Package {
+    name: "squish_app"
+    version: "1.5.0"
+    entry: "squish_app.main"
+    src: "."
+    deps: [
+        Dep { name: "squish_core", source: .Path { path: "../core-blood" }, allow_ffi: true }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}

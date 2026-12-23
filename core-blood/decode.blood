@@ -1,0 +1,137 @@
+/// Generic raster decoding for conversion, resizing, and PNG quantization.
+/// Uses pure Blood `pkg/image` for PNG, JPEG, WebP, GIF, BMP, and macOS ImageIO for HEIC, AVIF, TIFF.
+namespace squish
+
+/// Extracts `(width, height)` from image header without decoding pixels.
+pub fn probe_dimensions(data: [u8]) -> Option<(u32, u32)> {
+    let header = image.inspect(data, image.Caps.default()) catch {
+        _ => return .None
+    }
+    .Some((header.w, header.h))
+}
+
+/// Extracts the first EXIF orientation tag (1..=8) from a JPEG's APP1 segments.
+pub fn jpeg_orientation(data: [u8]) -> Option<u16> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 { return .None }
+    let pos: u64 = 2
+    while pos + 4 <= data.len() && data[pos] == 0xFF {
+        let marker = data[pos + 1]
+        if marker == 0xDA || marker == 0xD9 { return .None }
+        let seg_len = std.bytes.load_u16_be(data, pos + 2).to_u64()
+        if seg_len < 2 || pos + 2 + seg_len > data.len() { return .None }
+        if marker == 0xE1 {
+            let payload = data[pos + 4..pos + 2 + seg_len]
+            if exif_orientation(payload) is .Some(o) {
+                return .Some(o)
+            }
+        }
+        pos += 2 + seg_len
+    }
+    .None
+}
+
+/// Extracts the ICC profile from a PNG's `iCCP` chunk (if present).
+pub fn png_icc_profile(data: [u8]) -> Vec<u8> {
+    if data.len() < 16 { return [] }
+    let pos: u64 = 8
+    while pos + 8 <= data.len() {
+        let len = std.bytes.load_u32_be(data, pos).to_u64()
+        let body_start = pos + 8
+        if len > data.len() - body_start { return [] }
+        let is_iccp = data[pos + 4] == 'i' && data[pos + 5] == 'C'
+            && data[pos + 6] == 'C' && data[pos + 7] == 'P'
+        let is_idat = data[pos + 4] == 'I' && data[pos + 5] == 'D'
+            && data[pos + 6] == 'A' && data[pos + 7] == 'T'
+        if is_iccp {
+            let body = data[body_start..body_start + len]
+            // Skip NUL-terminated profile name + 1-byte compression method.
+            let nul: u64 = 0
+            while nul < body.len() && body[nul] != 0 { nul += 1 }
+            if nul + 2 < body.len() && body[nul + 1] == 0 {
+                let comp = body[nul + 2..body.len()]
+                let icc = std.compress.deflate.inflate_zlib(comp, std.compress.deflate.Options.default()) catch {
+                    _ => return []
+                }
+                return move icc
+            }
+            return []
+        }
+        if is_idat { return [] }
+        pos = body_start + len + 4
+    }
+    []
+}
+
+/// Extracts reassembled ICC profile from a JPEG's APP2 `ICC_PROFILE\0` chunks.
+pub fn jpeg_icc_profile(data: [u8]) -> Vec<u8> {
+    if data.len() < 4 || data[0] != 0xFF || data[1] != 0xD8 { return [] }
+    let out: Vec<u8> = []
+    let pos: u64 = 2
+    while pos + 4 <= data.len() && data[pos] == 0xFF {
+        let marker = data[pos + 1]
+        if marker == 0xDA || marker == 0xD9 { break }
+        let seg_len = std.bytes.load_u16_be(data, pos + 2).to_u64()
+        if seg_len < 2 || pos + 2 + seg_len > data.len() { break }
+        if marker == 0xE2 && seg_len >= 16 {
+            let payload = data[pos + 4..pos + 2 + seg_len]
+            if payload.len() >= 14
+                && payload[0] == 'I' && payload[1] == 'C' && payload[2] == 'C' && payload[3] == '_'
+                && payload[4] == 'P' && payload[5] == 'R' && payload[6] == 'O' && payload[7] == 'F'
+                && payload[8] == 'I' && payload[9] == 'L' && payload[10] == 'E' && payload[11] == 0
+            {
+                out.push_bytes(payload[14..payload.len()])
+            }
+        }
+        pos += 2 + seg_len
+    }
+    move out
+}
+
+/// Decodes any supported raster image and bakes EXIF orientation into the pixels.
+pub fn decode_raster(data: [u8]) -> Raster needs { SquishSys } fails { EngineError } {
+    let source = detect_format(data)
+    match source {
+        .Heic | .Avif | .Tiff => {
+            return imageio_decode_bytes(data) catch {
+                _ => fail EngineError.Decode { msg: "macOS couldn't decode this ${source.name()}." }
+            }
+        },
+        _ => {},
+    }
+    let header = image.inspect(data, image.Caps.default()) catch {
+        _ => fail EngineError.Decode { msg: "Failed to inspect ${source.name()} image" }
+    }
+    let img = image.decode(data, image.Caps.default()) catch {
+        _ => fail EngineError.Decode { msg: "Failed to decode ${source.name()} image" }
+    }
+    let has_alpha = header.has_alpha && rgba_has_transparency(img.pixels.view_of())
+    let icc: Vec<u8> = match source {
+        .Png => png_icc_profile(data),
+        .Jpeg => jpeg_icc_profile(data),
+        _ => [],
+    }
+    let w = img.w
+    let h = img.h
+    let pixels = if has_alpha {
+        move img.pixels
+    } else {
+        rgba_to_rgb(img.pixels.view_of(), w, h)
+    }
+    let bpp: u32 = if has_alpha { 4 } else { 3 }
+    let (fw, fh, fpixels) = match source {
+        .Jpeg => match jpeg_orientation(data) {
+            .Some(orient) if orient > 1 && orient <= 8 => {
+                apply_exif_orientation(pixels.view_of(), w, h, bpp, orient)
+            },
+            _ => (w, h, move pixels),
+        },
+        _ => (w, h, move pixels),
+    }
+    Raster {
+        width: fw,
+        height: fh,
+        has_alpha,
+        pixels: move fpixels,
+        icc: move icc,
+    }
+}

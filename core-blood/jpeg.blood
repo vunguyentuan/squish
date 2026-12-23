@@ -1,0 +1,546 @@
+/// JPEG optimization via vendored mozjpeg (with GCD-parallel trellis quantization)
+/// and parallel progressive scan search orchestrated in Blood via `std.tasks`.
+namespace squish
+
+priv const APP0: u8 = 0xE0
+priv const APP1: u8 = 0xE1
+priv const APP2: u8 = 0xE2
+priv const APP14: u8 = 0xEE
+
+priv const LUMA_AL_MAX: u64 = 3
+priv const CHROMA_AL_MAX: u64 = 2
+priv const LUMA_SPLIT_START: u64 = 12
+priv const LUMA_SCANS: u64 = 23
+priv const CHROMA_AL_START: u64 = 26
+priv const CHROMA_SPLIT_START: u64 = 42
+priv const ALL_SCANS: u64 = 64
+priv const FREQ_SPLITS: [i32; 5] = [2, 8, 5, 12, 18]
+
+@derive(Copy)
+priv struct ScanSpec {
+    id: u64,
+    comps: i32,
+    c0: i32,
+    c1: i32,
+    c2: i32,
+    ss: i32,
+    se: i32,
+    ah: i32,
+    al: i32,
+}
+
+priv fn mk_scan(id: u64, comp: i32, ss: i32, se: i32, ah: i32, al: i32) -> ScanSpec {
+    ScanSpec { id, comps: 1, c0: comp, c1: 0, c2: 0, ss, se, ah, al }
+}
+
+priv fn keeps_marker(marker: u8, payload: [u8], keep_meta: bool, keep_icc: bool) -> bool {
+    if marker == APP0 || marker == APP14 { return false }
+    if marker == APP2 && payload.len() >= 12
+        && payload[0] == 'I' && payload[1] == 'C' && payload[2] == 'C' && payload[3] == '_'
+        && payload[4] == 'P' && payload[5] == 'R' && payload[6] == 'O' && payload[7] == 'F'
+        && payload[8] == 'I' && payload[9] == 'L' && payload[10] == 'E' && payload[11] == 0
+    {
+        return keep_icc
+    }
+    keep_meta
+}
+
+priv fn push_marker(mut out: std.bytes.Bytes, marker: u8, payload: [u8]) {
+    out.push_byte(marker)
+    out.push_u32_le(payload.len().to_u32())
+    out.push_bytes(payload)
+}
+
+/// Filters flat serialized markers `[u8 marker, u32_le len, payload...]` per policy,
+/// appending a 34-byte EXIF orientation marker if metadata was stripped.
+priv fn filter_markers(raw: [u8], settings: Settings) -> Vec<u8> {
+    let keep_meta = !settings.strip_metadata
+    let keep_icc = settings.keep_color_profile || keep_meta
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 40)
+    let orient: Option<u16> = .None
+    let off: u64 = 0
+    while off + 5 <= raw.len() {
+        let marker = raw[off]
+        let dlen = std.bytes.load_u32_le(raw, off + 1).to_u64()
+        off += 5
+        if off + dlen > raw.len() { break }
+        let payload = raw[off..off + dlen]
+        off += dlen
+        if keeps_marker(marker, payload, keep_meta, keep_icc) {
+            push_marker(mut out, marker, payload)
+        }
+        if !keep_meta && marker == APP1 && orient is .None {
+            match exif_orientation(payload) {
+                .Some(o) if o > 1 && o <= 8 => { orient = .Some(o) },
+                _ => {},
+            }
+        }
+    }
+    if orient is .Some(o) {
+        let app1 = minimal_orientation_app1(o)
+        push_marker(mut out, APP1, app1.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_icc_markers(icc: [u8], settings: Settings) -> Vec<u8> {
+    if icc.len() == 0 || (!settings.keep_color_profile && settings.strip_metadata) {
+        return []
+    }
+    let max_data: u64 = 65_519
+    let count = (icc.len() + max_data - 1) / max_data
+    let out = std.bytes.Bytes.with_capacity(icc.len() + count * 20)
+    for i in 0..count {
+        let start = i * max_data
+        let end = if start + max_data < icc.len() { start + max_data } else { icc.len() }
+        let chunk = icc[start..end]
+        out.push_byte(APP2)
+        out.push_u32_le((14 + chunk.len()).to_u32())
+        out.push_bytes(b"ICC_PROFILE\x00")
+        out.push_byte((i + 1).to_u8())
+        out.push_byte(count.to_u8())
+        out.push_bytes(chunk)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Splits a one-scan JPEG into `(frame_head, scan_bytes)` up to EOI.
+priv fn split_scan(jpeg: [u8]) -> Option<(u64, u64)> {
+    if jpeg.len() < 4 { return .None }
+    let i: u64 = 2
+    let frame_end: Option<u64> = .None
+    while i + 4 <= jpeg.len() && jpeg[i] == 0xFF {
+        let marker = jpeg[i + 1]
+        let seg_len = std.bytes.load_u16_be(jpeg, i + 2).to_u64()
+        i += 2 + seg_len
+        if marker >= 0xC0 && marker <= 0xC2 {
+            frame_end = .Some(i)
+        }
+        if marker == 0xDA {
+            while i + 1 < jpeg.len() {
+                if jpeg[i] == 0xFF && jpeg[i + 1] != 0 && !(jpeg[i + 1] >= 0xD0 && jpeg[i + 1] <= 0xD7) {
+                    break
+                }
+                i += 1
+            }
+            if i + 2 <= jpeg.len() && jpeg[i] == 0xFF && jpeg[i + 1] == 0xD9 {
+                if frame_end is .Some(fe) {
+                    return .Some((fe, i))
+                }
+            }
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn encode_one_scan(coefs_tok: u64, spec: ScanSpec, markers: [u8], want_head: bool) -> Vec<u8> needs { SquishSys } fails { EngineError } {
+    let tok: u64 = 0
+    let len: u64 = 0
+    let rc = SquishSys.jpeg_encode_scan(
+        coefs_tok,
+        spec.comps, spec.c0, spec.c1, spec.c2,
+        spec.ss, spec.se, spec.ah, spec.al,
+        markers,
+        mut tok, mut len,
+    )
+    if rc != 0 || tok == 0 {
+        if tok != 0 { SquishSys.tok_free(tok) }
+        fail EngineError.Encode { msg: "mozjpeg scan encode failed" }
+    }
+    let file = take_tok(tok, len)
+    let .Some((fe, eoi)) = split_scan(file.view_of()) else {
+        fail EngineError.Encode { msg: "mozjpeg: unexpected scan layout" }
+    }
+    if want_head {
+        file.slice(0, eoi)
+    } else {
+        file.slice(fe, eoi)
+    }
+}
+
+priv fn encode_batch_parallel(coefs_tok: u64, specs: [ScanSpec]) -> Vec<(u64, Vec<u8>)> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    let out: Vec<(u64, Vec<u8>)> = Vec.with_capacity(specs.len())
+    let tasks: Vec<std.tasks.Task<Vec<u8>, EngineError>> = Vec.with_capacity(specs.len())
+    let empty: [u8] = b""
+    scope {
+        for k in 0..specs.len() {
+            let sp = specs[k]
+            let cid = sp.id
+            let comps = sp.comps
+            let c0 = sp.c0
+            let c1 = sp.c1
+            let c2 = sp.c2
+            let ss = sp.ss
+            let se = sp.se
+            let ah = sp.ah
+            let al = sp.al
+            let _ = cid
+            tasks.push_linear(fork {
+                encode_one_scan(
+                    coefs_tok,
+                    ScanSpec { id: 0, comps, c0, c1, c2, ss, se, ah, al },
+                    empty,
+                    false,
+                )?
+            })
+        }
+        let first_err: Option<EngineError> = .None
+        for i in 0..specs.len() {
+            let pop_res = try { tasks.pop_linear()? }
+            match move pop_res {
+                .Ok(task) => match std.tasks.Task.join(move task) {
+                    .Ok(bytes) => {
+                        let rev_id = specs[specs.len() - 1 - i].id
+                        out.push((rev_id, move bytes))
+                    },
+                    .Err(e) => {
+                        if first_err is .None { first_err = .Some(e) }
+                    },
+                },
+                .Err(_) => {
+                    if first_err is .None {
+                        first_err = .Some(EngineError.Encode { msg: "missing scan task" })
+                    }
+                },
+            }
+        }
+        let _ = tasks.drain_with { move task =>
+            let _ = std.tasks.Task.join(move task)
+        }
+        if first_err is .Some(e) { fail e }
+    }
+    move out
+}
+
+priv fn pick_al(max: u64, costs: [u64]) -> u64 {
+    let best: u64 = 0
+    let best_cost = costs[0]
+    for al in 1..=max {
+        let c = costs[al]
+        if c >= best_cost { break }
+        best_cost = c
+        best = al
+    }
+    best
+}
+
+priv fn pick_split(first: u64, costs: [u64]) -> u64 {
+    let best: u64 = 0
+    let best_cost = first
+    for idx in 1..=5u64 {
+        let c = costs[idx - 1]
+        if c < best_cost {
+            best_cost = c
+            best = idx
+        }
+        if (idx == 2 && best == 0) || (idx == 3 && best != 2) || (idx == 4 && best != 4) {
+            break
+        }
+    }
+    best
+}
+
+priv fn encode_progressive(coefs_tok: u64, markers: [u8]) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    let comps = SquishSys.jpeg_coefs_components(coefs_tok)
+    let color = comps == 3
+    let dc = if color {
+        ScanSpec { id: 0, comps: 3, c0: 0, c1: 1, c2: 2, ss: 0, se: 0, ah: 0, al: 0 }
+    } else {
+        mk_scan(0, 0, 0, 0, 0, 0)
+    }
+    let head = encode_one_scan(coefs_tok, dc, markers, true)?
+
+    // Luma round 1
+    let luma_r1: Vec<ScanSpec> = [mk_scan(1, 0, 1, 8, 0, 0), mk_scan(2, 0, 9, 63, 0, 0)]
+    for al in 1..=LUMA_AL_MAX {
+        let a = al.to_i32()
+        let base = 3 * al
+        luma_r1.push(mk_scan(base, 0, 1, 63, a, a - 1))
+        luma_r1.push(mk_scan(base + 1, 0, 1, 8, 0, a))
+        luma_r1.push(mk_scan(base + 2, 0, 9, 63, 0, a))
+    }
+    let chroma_r1: Vec<ScanSpec> = []
+    if color {
+        let c0 = CHROMA_AL_START
+        chroma_r1.push(mk_scan(c0, 1, 1, 8, 0, 0))
+        chroma_r1.push(mk_scan(c0 + 1, 1, 9, 63, 0, 0))
+        chroma_r1.push(mk_scan(c0 + 2, 2, 1, 8, 0, 0))
+        chroma_r1.push(mk_scan(c0 + 3, 2, 9, 63, 0, 0))
+        for al in 1..=CHROMA_AL_MAX {
+            let a = al.to_i32()
+            let base = c0 + 4 + 6 * (al - 1)
+            chroma_r1.push(mk_scan(base, 1, 1, 63, a, a - 1))
+            chroma_r1.push(mk_scan(base + 1, 2, 1, 63, a, a - 1))
+            chroma_r1.push(mk_scan(base + 2, 1, 1, 8, 0, a))
+            chroma_r1.push(mk_scan(base + 3, 1, 9, 63, 0, a))
+            chroma_r1.push(mk_scan(base + 4, 2, 1, 8, 0, a))
+            chroma_r1.push(mk_scan(base + 5, 2, 9, 63, 0, a))
+        }
+    }
+
+    // Run both round-1 batches together in parallel.
+    let all_r1: Vec<ScanSpec> = []
+    for s in luma_r1.view_of() { all_r1.push(s) }
+    for s in chroma_r1.view_of() { all_r1.push(s) }
+    let r1_segs = encode_batch_parallel(coefs_tok, all_r1.view_of())?
+
+    let by_id: Vec<Vec<u8>> = []
+    for _ in 0..ALL_SCANS { by_id.push([]) }
+    let sz: Vec<u64> = Vec.filled(ALL_SCANS, 0)
+    for seg in move r1_segs {
+        sz[seg.0] = seg.1.len()
+        by_id[seg.0] = move seg.1
+    }
+
+    // Pick best luma & chroma AL
+    let luma_costs: Vec<u64> = Vec.filled(LUMA_AL_MAX + 1, 0)
+    for al in 0..=LUMA_AL_MAX {
+        let sum = sz[1 + 3 * al] + sz[2 + 3 * al]
+        for i in 0..al { sum += sz[3 + 3 * i] }
+        luma_costs[al] = sum
+    }
+    let best_al_luma = pick_al(LUMA_AL_MAX, luma_costs.view_of())
+
+    let best_al_chroma: u64 = 0
+    if color {
+        let chroma_costs: Vec<u64> = Vec.filled(CHROMA_AL_MAX + 1, 0)
+        for al in 0..=CHROMA_AL_MAX {
+            let b = CHROMA_AL_START + 6 * al
+            let sum = sz[b] + sz[b + 1] + sz[b + 2] + sz[b + 3]
+            for i in 0..al {
+                sum += sz[CHROMA_AL_START + 4 + 6 * i] + sz[CHROMA_AL_START + 5 + 6 * i]
+            }
+            chroma_costs[al] = sum
+        }
+        best_al_chroma = pick_al(CHROMA_AL_MAX, chroma_costs.view_of())
+    }
+
+    // Round 2: frequency splits for luma & chroma in parallel
+    let r2: Vec<ScanSpec> = [mk_scan(LUMA_SPLIT_START, 0, 1, 63, 0, best_al_luma.to_i32())]
+    for i in 0..5u64 {
+        let f = FREQ_SPLITS[i]
+        let n = LUMA_SPLIT_START + 1 + 2 * i
+        r2.push(mk_scan(n, 0, 1, f, 0, best_al_luma.to_i32()))
+        r2.push(mk_scan(n + 1, 0, f + 1, 63, 0, best_al_luma.to_i32()))
+    }
+    if color {
+        let c = CHROMA_SPLIT_START
+        let a = best_al_chroma.to_i32()
+        r2.push(mk_scan(c, 1, 1, 63, 0, a))
+        r2.push(mk_scan(c + 1, 2, 1, 63, 0, a))
+        for i in 0..5u64 {
+            let f = FREQ_SPLITS[i]
+            let n = c + 2 + 4 * i
+            r2.push(mk_scan(n, 1, 1, f, 0, a))
+            r2.push(mk_scan(n + 1, 1, f + 1, 63, 0, a))
+            r2.push(mk_scan(n + 2, 2, 1, f, 0, a))
+            r2.push(mk_scan(n + 3, 2, f + 1, 63, 0, a))
+        }
+    }
+    let r2_segs = encode_batch_parallel(coefs_tok, r2.view_of())?
+    for seg in move r2_segs {
+        sz[seg.0] = seg.1.len()
+        by_id[seg.0] = move seg.1
+    }
+
+    let lsplit_costs: Vec<u64> = []
+    for idx in 1..=5u64 {
+        lsplit_costs.push(sz[LUMA_SPLIT_START + 2 * idx - 1] + sz[LUMA_SPLIT_START + 2 * idx])
+    }
+    let split_luma = pick_split(sz[LUMA_SPLIT_START], lsplit_costs.view_of())
+
+    let split_chroma: u64 = 0
+    if color {
+        let c = CHROMA_SPLIT_START
+        let csplit_costs: Vec<u64> = []
+        for idx in 1..=5u64 {
+            csplit_costs.push(sz[c + 4 * idx - 2] + sz[c + 4 * idx - 1] + sz[c + 4 * idx] + sz[c + 4 * idx + 1])
+        }
+        split_chroma = pick_split(sz[c] + sz[c + 1], csplit_costs.view_of())
+    }
+
+    // Assemble scans in mozjpeg's exact order (`select_scans`).
+    let order: Vec<u64> = []
+    if split_luma == 0 {
+        order.push(LUMA_SPLIT_START)
+    } else {
+        order.push(LUMA_SPLIT_START + 2 * split_luma - 1)
+        order.push(LUMA_SPLIT_START + 2 * split_luma)
+    }
+    let min_al = if best_al_luma < best_al_chroma { best_al_luma } else { best_al_chroma }
+    let al = best_al_luma
+    while al > min_al {
+        al -= 1
+        order.push(3 + 3 * al)
+    }
+    if color {
+        let c = CHROMA_SPLIT_START
+        if split_chroma == 0 {
+            order.push(c)
+            order.push(c + 1)
+        } else {
+            let start = c + 4 * split_chroma - 2
+            order.push(start)
+            order.push(start + 1)
+            order.push(start + 2)
+            order.push(start + 3)
+        }
+        let ac = best_al_chroma
+        while ac > min_al {
+            ac -= 1
+            order.push(CHROMA_AL_START + 4 + 6 * ac)
+            order.push(CHROMA_AL_START + 5 + 6 * ac)
+        }
+    }
+    let am = min_al
+    while am > 0 {
+        am -= 1
+        order.push(3 + 3 * am)
+        if color {
+            order.push(CHROMA_AL_START + 4 + 6 * am)
+            order.push(CHROMA_AL_START + 5 + 6 * am)
+        }
+    }
+
+    let out: Vec<u8> = move head
+    for id in order.view_of() {
+        out.push_bytes(by_id[id].view_of())
+    }
+    out.push(0xFF)
+    out.push(0xD9)
+    move out
+}
+
+priv fn jpeg_compress_pixels(pixels: [u8], w: u32, h: u32, comps: u32, markers: [u8], settings: Settings) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    let q = clamp_quality(settings.quality)
+    let full_chroma: u32 = if q >= 90 { 1 } else { 0 }
+    let tok = SquishSys.jpeg_quantize(pixels, w, h, comps, q, full_chroma)
+    if tok == 0 {
+        fail EngineError.Encode { msg: "mozjpeg quantize failed" }
+    }
+    defer SquishSys.jpeg_coefs_free(tok)
+    let c = SquishSys.jpeg_coefs_components(tok)
+    let ycbcr = SquishSys.jpeg_coefs_is_ycbcr(tok) != 0
+    if (c == 3 && ycbcr) || c == 1 {
+        return encode_progressive(tok, markers)?
+    }
+    let otok: u64 = 0
+    let olen: u64 = 0
+    let rc = SquishSys.jpeg_compress_fallback(pixels, w, h, comps, q, markers, mut otok, mut olen)
+    if rc != 0 || otok == 0 {
+        if otok != 0 { SquishSys.tok_free(otok) }
+        fail EngineError.Encode { msg: "mozjpeg fallback compress failed" }
+    }
+    take_tok(otok, olen)
+}
+
+priv fn jpeg_transcode_lossless(data: [u8], settings: Settings) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    let mtok: u64 = 0
+    let mlen: u64 = 0
+    let tok = SquishSys.jpeg_read_coefs(data, 1, mut mtok, mut mlen)
+    if tok == 0 {
+        if mtok != 0 { SquishSys.tok_free(mtok) }
+        fail EngineError.Decode { msg: "mozjpeg couldn't read coefficients" }
+    }
+    defer SquishSys.jpeg_coefs_free(tok)
+    let raw_markers = take_tok(mtok, mlen)
+    let c = SquishSys.jpeg_coefs_components(tok)
+    let ycbcr = SquishSys.jpeg_coefs_is_ycbcr(tok) != 0
+    if (c == 3 && ycbcr) || c == 1 {
+        let markers = filter_markers(raw_markers.view_of(), settings)
+        return encode_progressive(tok, markers.view_of())?
+    }
+    // Non-YCbCr fallback (RGB/CMYK)
+    let keep_meta: u32 = if settings.strip_metadata { 0 } else { 1 }
+    let keep_icc: u32 = if settings.keep_color_profile || !settings.strip_metadata { 1 } else { 0 }
+    let orient_app1: Vec<u8> = if settings.strip_metadata {
+        match jpeg_orientation(data) {
+            .Some(o) if o > 1 && o <= 8 => minimal_orientation_app1(o),
+            _ => [],
+        }
+    } else {
+        []
+    }
+    let otok: u64 = 0
+    let olen: u64 = 0
+    let rc = SquishSys.jpeg_transcode_fallback(data, keep_meta, keep_icc, orient_app1.view_of(), mut otok, mut olen)
+    if rc != 0 || otok == 0 {
+        if otok != 0 { SquishSys.tok_free(otok) }
+        fail EngineError.Encode { msg: "mozjpeg transcode failed" }
+    }
+    take_tok(otok, olen)
+}
+
+priv fn jpeg_recompress_lossy(data: [u8], settings: Settings) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    let ptok: u64 = 0
+    let plen: u64 = 0
+    let w: u32 = 0
+    let h: u32 = 0
+    let comps: u32 = 0
+    let mtok: u64 = 0
+    let mlen: u64 = 0
+    let rc = SquishSys.jpeg_decode_pixels(data, mut ptok, mut plen, mut w, mut h, mut comps, mut mtok, mut mlen)
+    if rc == -2 {
+        if ptok != 0 { SquishSys.tok_free(ptok) }
+        if mtok != 0 { SquishSys.tok_free(mtok) }
+        fail EngineError.Unsupported { msg: "CMYK JPEG is kept lossless" }
+    }
+    if rc != 0 || ptok == 0 {
+        if ptok != 0 { SquishSys.tok_free(ptok) }
+        if mtok != 0 { SquishSys.tok_free(mtok) }
+        fail EngineError.Decode { msg: "mozjpeg decode failed" }
+    }
+    let pixels = take_tok(ptok, plen)
+    let raw_markers = take_tok(mtok, mlen)
+    let markers = filter_markers(raw_markers.view_of(), settings)
+    jpeg_compress_pixels(pixels.view_of(), w, h, comps, markers.view_of(), settings)?
+}
+
+/// Optimizes an existing JPEG (lossless transcode, or lossy trellis vs lossless — smaller wins).
+pub fn jpeg_optimize(data: [u8], settings: Settings) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    if settings.lossless {
+        return jpeg_transcode_lossless(data, settings)?
+    }
+    let lossy_res = try { jpeg_recompress_lossy(data, settings)? }
+    if lossy_res is .Ok(small) {
+        // Same heuristic as Rust Squish: skip lossless transcode when lossy already halved the file.
+        if small.len() * 2 < data.len() {
+            return move small
+        }
+        let lossless_res = try { jpeg_transcode_lossless(data, settings)? }
+        if lossless_res is .Ok(ll) {
+            if ll.len() < small.len() { return move ll }
+        }
+        return move small
+    }
+    jpeg_transcode_lossless(data, settings)?
+}
+
+/// Encodes a decoded Raster as progressive mozjpeg (alpha flattened onto white).
+pub fn jpeg_encode_raster(raster: view Raster, settings: Settings) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    let markers = build_icc_markers(raster.icc.view_of(), settings)
+    let w = raster.width
+    let h = raster.height
+    let rgb = if raster.has_alpha {
+        let src = raster.pixels.view_of()
+        let npix = w.to_u64() * h.to_u64()
+        let out: Vec<u8> = Vec.filled(npix * 3, 255)
+        let dst = out.items.slice_mut(0, npix * 3)
+        for i in 0..npix {
+            let s = i * 4
+            let d = i * 3
+            let a = src[s + 3].to_u32()
+            let inv = 255 - a
+            dst[d] = ((src[s].to_u32() * a + 255 * inv + 127) / 255).to_u8()
+            dst[d + 1] = ((src[s + 1].to_u32() * a + 255 * inv + 127) / 255).to_u8()
+            dst[d + 2] = ((src[s + 2].to_u32() * a + 255 * inv + 127) / 255).to_u8()
+        }
+        move out
+    } else {
+        let copy: Vec<u8> = Vec.with_capacity(raster.pixels.len())
+        copy.push_bytes(raster.pixels.view_of())
+        move copy
+    }
+    jpeg_compress_pixels(rgb.view_of(), w, h, 3, markers.view_of(), settings)?
+}

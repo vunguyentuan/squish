@@ -1,0 +1,167 @@
+/// WebP optimization & encoding: libwebp method 4/5/6 + parallel pure-Blood SharpYUV.
+namespace squish
+
+priv const MIN_BANDED_SIDE: u32 = 256
+priv const BAND_OVERLAP: u64 = 16
+
+priv fn webp_method(effort: u8) -> i32 {
+    match clamp_effort(effort) {
+        0 => 4,
+        1 => 5,
+        _ => 6,
+    }
+}
+
+/// Re-encodes an existing WebP. Lossless sources stay lossless.
+pub fn webp_reencode(data: [u8], settings: Settings) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    if is_animated_webp(data) {
+        fail EngineError.Unsupported { msg: "Animated WebP is not supported yet" }
+    }
+    let source_lossless = is_lossless_webp(data)
+    if settings.lossless && !source_lossless {
+        let out: Vec<u8> = Vec.with_capacity(data.len())
+        out.push_bytes(data)
+        return move out
+    }
+    let raster = decode_raster(data)?
+    webp_encode(raster, settings.lossless || source_lossless, settings)?
+}
+
+pub fn webp_encode(raster: view Raster, lossless: bool, settings: Settings) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    let method = webp_method(settings.effort)
+    let pass: i32 = if settings.effort >= 2 { 6 } else { 1 }
+    let quality: f32 = if lossless {
+        match clamp_effort(settings.effort) {
+            0 => 50.0f32,
+            1 => 80.0f32,
+            _ => 100.0f32,
+        }
+    } else {
+        clamp_quality(settings.quality).to_f32()
+    }
+    let w = raster.width
+    let h = raster.height
+    if !lossless && w >= MIN_BANDED_SIDE && h >= MIN_BANDED_SIDE {
+        return webp_encode_banded(raster, quality, method, pass)?
+    }
+    let tok: u64 = 0
+    let len: u64 = 0
+    let rc = SquishSys.webp_encode_rgb(
+        raster.pixels.view_of(),
+        w,
+        h,
+        if raster.has_alpha { 1 } else { 0 },
+        if lossless { 1 } else { 0 },
+        quality,
+        method,
+        pass,
+        mut tok,
+        mut len,
+    )
+    if rc != 0 || tok == 0 {
+        if tok != 0 { SquishSys.tok_free(tok) }
+        fail EngineError.Encode { msg: "libwebp encode failed" }
+    }
+    take_tok(tok, len)
+}
+
+/// Runs pure-Blood SharpYUV across overlapping horizontal bands in parallel using `std.tasks`.
+priv fn webp_encode_banded(raster: view Raster, quality: f32, method: i32, pass: i32) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    let w = raster.width.to_u64()
+    let h = raster.height.to_u64()
+    let step: u64 = if raster.has_alpha { 4 } else { 3 }
+    let stride = w * step
+    let uv_w = (w + 1) / 2
+    let uv_h = (h + 1) / 2
+
+    let threads = std.num.max<u64>(1, std.tasks.Tasks.width())
+    let raw_band = (h + threads * 2 - 1) / (threads * 2)
+    let min_band = BAND_OVERLAP * 8
+    let band_base = if raw_band > min_band { raw_band } else { min_band }
+    let band = (band_base + 1) & 0xFFFF_FFFF_FFFF_FFFE
+    let num_bands = (h + band - 1) / band
+
+    let band_indices: Vec<u64> = Vec.with_capacity(num_bands)
+    for i in 0..num_bands { band_indices.push(i) }
+
+    // Each band produces its own non-overlapping (y, u, v) slice; pure Blood, zero locks.
+    let pixels = raster.pixels.view_of()
+    let bands = std.tasks.par_map(band_indices.view_of(), { bi =>
+        let start = bi * band
+        let end = if start + band < h { start + band } else { h }
+        let src_start = if start > BAND_OVERLAP { start - BAND_OVERLAP } else { 0 }
+        let src_end = if end + BAND_OVERLAP < h { end + BAND_OVERLAP } else { h }
+        let rows = src_end - src_start
+        let rows_uv = (rows + 1) / 2
+        let by: Vec<u8> = Vec.filled(w * rows, 0)
+        let bu: Vec<u8> = Vec.filled(uv_w * rows_uv, 0)
+        let bv: Vec<u8> = Vec.filled(uv_w * rows_uv, 0)
+        sharpyuv_convert(
+            pixels,
+            src_start * stride,
+            step,
+            stride,
+            w,
+            rows,
+            mut by.items.slice_mut(0, by.len()),
+            w,
+            mut bu.items.slice_mut(0, bu.len()),
+            mut bv.items.slice_mut(0, bv.len()),
+            uv_w,
+        )
+        let skip = start - src_start
+        let out_rows = end - start
+        let out_uv_rows = (out_rows + 1) / 2
+        let sy_off = skip * w
+        let suv_off = (skip / 2) * uv_w
+        let oy = by.slice(sy_off, sy_off + out_rows * w)
+        let ou = bu.slice(suv_off, suv_off + out_uv_rows * uv_w)
+        let ov = bv.slice(suv_off, suv_off + out_uv_rows * uv_w)
+        (oy, ou, ov)
+    })
+
+    let y_plane: Vec<u8> = Vec.with_capacity(w * h)
+    let u_plane: Vec<u8> = Vec.with_capacity(uv_w * uv_h)
+    let v_plane: Vec<u8> = Vec.with_capacity(uv_w * uv_h)
+    for b in bands.view_of() {
+        y_plane.push_bytes(b.0.view_of())
+        u_plane.push_bytes(b.1.view_of())
+        v_plane.push_bytes(b.2.view_of())
+    }
+
+    let a_plane: Vec<u8> = if raster.has_alpha {
+        let a: Vec<u8> = Vec.filled(w * h, 255)
+        let ad = a.items.slice_mut(0, w * h)
+        for idx in 0..(w * h) {
+            ad[idx] = pixels[idx * 4 + 3]
+        }
+        move a
+    } else {
+        []
+    }
+
+    let tok: u64 = 0
+    let len: u64 = 0
+    let rc = SquishSys.webp_encode_yuv420(
+        y_plane.view_of(),
+        std.ffi.CSize.from_u64(w),
+        u_plane.view_of(),
+        std.ffi.CSize.from_u64(uv_w),
+        v_plane.view_of(),
+        std.ffi.CSize.from_u64(uv_w),
+        a_plane.view_of(),
+        std.ffi.CSize.from_u64(if raster.has_alpha { w } else { 0 }),
+        raster.width,
+        raster.height,
+        quality,
+        method,
+        pass,
+        mut tok,
+        mut len,
+    )
+    if rc != 0 || tok == 0 {
+        if tok != 0 { SquishSys.tok_free(tok) }
+        fail EngineError.Encode { msg: "libwebp YUV encode failed" }
+    }
+    take_tok(tok, len)
+}

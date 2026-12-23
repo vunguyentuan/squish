@@ -1,0 +1,29 @@
+/// Squish image optimization engine and CLI in Blood.
+Package {
+    name: "squish_core"
+    version: "1.5.0"
+    entry: "squish.main"
+    src: "."
+    deps: [
+        Dep { name: "image", source: .Blood }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "squish_*",
+        ]
+        common: Link {
+            include_dirs: ["c_shim"]
+        }
+        macos: Link {
+            c_sources: ["c_shim/squish_ffi.c"]
+            include_dirs: [
+                "c_shim",
+                "c_shim/build/include",
+            ]
+            c_flags: ["-O3", "-DNO_PROC_FOPEN=1", "-Wno-unused-parameter"]
+            lib_dirs: ["c_shim/build/lib"]
+            libs: ["mozjpeg_squish", "webp", "webpmux", "sharpyuv", "objc"]
+            frameworks: ["CoreFoundation", "CoreGraphics", "ImageIO"]
+        }
+    }
+}

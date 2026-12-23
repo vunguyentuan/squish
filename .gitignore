@@ -5,3 +5,9 @@ core/target/
 *.squish-partial
 .wrangler/
 packaging/homebrew/squish.rb
+.blood/
+core-blood/.blood/
+core-blood/build/
+core-blood/c_shim/build/
+app-blood/.blood/
+app-blood/build/

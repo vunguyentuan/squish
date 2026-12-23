@@ -1,0 +1,196 @@
+/// Format dispatch and the "never make a file bigger" rule.
+namespace squish
+
+priv fn is_encodable(format: Format) -> bool {
+    match format {
+        .Png | .Jpeg | .WebP | .Avif => true,
+        _ => false,
+    }
+}
+
+priv fn encode_raster(raster: view Raster, target: Format, settings: Settings) -> Vec<u8> needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    match target {
+        .WebP => webp_encode(raster, settings.lossless, settings)?,
+        .Avif => {
+            let icc: [u8] = if settings.keep_color_profile || !settings.strip_metadata {
+                raster.icc.view_of()
+            } else {
+                b""
+            }
+            let q = if settings.lossless { 100 } else { settings.quality }
+            imageio_encode_avif_bytes(raster, icc, q)?
+        },
+        .Jpeg => jpeg_encode_raster(raster, settings)?,
+        .Png => png_encode_raster(raster, settings)?,
+        other => fail EngineError.Unsupported { msg: "Can't encode ${other.name()}" },
+    }
+}
+
+priv fn animated_gif(input: [u8], settings: Settings) -> Outcome needs { SquishSys } fails { EngineError } {
+    if settings.target != .WebP {
+        fail EngineError.Unsupported { msg: "Animated GIFs can only be converted to WebP or MP4" }
+    }
+    let anim = gif_to_webp(input, settings)?
+    let note: Option<str> = if anim.data.len() >= input.len() {
+        .Some("Converted file is larger than the original")
+    } else {
+        .None
+    }
+    Outcome {
+        data: .Some(move anim.data),
+        input_format: .Gif,
+        output_format: .WebP,
+        width: anim.width,
+        height: anim.height,
+        note,
+    }
+}
+
+pub fn optimize_bytes(input: [u8], settings: Settings) -> Outcome needs { SquishSys, std.tasks.Tasks } fails { EngineError } {
+    let input_format = detect_format(input)
+    let (init_w, init_h): (u32, u32) = match input_format {
+        .Svg | .Unknown | .Heic | .Avif | .Tiff => (0, 0),
+        _ => match probe_dimensions(input) {
+            .Some(sz) => sz,
+            .None => (0, 0),
+        },
+    }
+    if input_format == .Gif && is_animated_gif(input) {
+        return animated_gif(input, settings)?
+    }
+    let target = if settings.target == .Unknown { input_format } else { settings.target }
+    let converting = target != input_format
+    let animated = is_animated_png(input) || is_animated_webp(input)
+    let can_resize = !animated && is_encodable(target)
+    let resizing = can_resize && (resize_fit(init_w, init_h, settings.max_dimension) is .Some(_))
+
+    let (encoded, output_format, out_w, out_h) = if converting || resizing {
+        match input_format {
+            .Svg | .Unknown => {
+                fail EngineError.Unsupported { msg: "Can't convert ${input_format.name()} to ${target.name()}" }
+            },
+            _ => {},
+        }
+        let raster = decode_raster(input)?
+        let resized = if can_resize {
+            match resize_fit(raster.width, raster.height, settings.max_dimension) {
+                .Some((rw, rh)) => downscale_raster(move raster, rw, rh)?,
+                .None => move raster,
+            }
+        } else {
+            move raster
+        }
+        let w = resized.width
+        let h = resized.height
+        let bytes = encode_raster(resized, target, settings)?
+        (move bytes, target, w, h)
+    } else {
+        let bytes = match input_format {
+            .Png => png_optimize(input, settings)?,
+            .Jpeg => jpeg_optimize(input, settings)?,
+            .WebP => webp_reencode(input, settings)?,
+            .Svg => optimize_svg(input)?,
+            .Unknown => fail EngineError.Unsupported { msg: "Not an image Squish understands" },
+            other => fail EngineError.Unsupported { msg: "${other.name()} can only be converted (pick WebP, AVIF or JPEG output)" },
+        }
+        (move bytes, input_format, init_w, init_h)
+    }
+
+    let reshaped = converting || resizing
+    let note: Option<str> = if reshaped && encoded.len() >= input.len() {
+        if converting {
+            .Some("Converted file is larger than the original")
+        } else {
+            .Some("Resized file is larger than the original")
+        }
+    } else {
+        .None
+    }
+    let data: Option<Vec<u8>> = if reshaped || encoded.len() < input.len() {
+        .Some(move encoded)
+    } else {
+        .None
+    }
+    Outcome {
+        data,
+        input_format,
+        output_format,
+        width: out_w,
+        height: out_h,
+        note,
+    }
+}
+
+/// Optimizes `input_path` and writes to `output_path` atomically only when smaller (or reshaped).
+pub fn optimize_file(input_path: str, output_path: str, options: SquishOptions) -> Report needs { SquishSys, std.tasks.Tasks, std.sys.Fs } {
+    let start_ns = std.perf.now_ns()
+    let data = std.sys.Fs.read(input_path) catch {
+        e => return Report.failure(SQUISH_ERR_IO, "read failed: ${e}")
+    }
+    let settings = Settings {
+        quality: clamp_quality(options.quality),
+        lossless: options.lossless,
+        strip_metadata: options.strip_metadata,
+        keep_color_profile: options.keep_color_profile,
+        effort: clamp_effort(options.effort),
+        target: Format.from_u8(options.output_format),
+        max_dimension: options.max_dimension,
+    }
+    let original_size = data.len()
+
+    let report = match try { optimize_bytes(data.view_of(), settings)? } {
+        .Ok(outcome) => {
+            let status = SQUISH_ALREADY_OPTIMAL
+            let optimized_size = original_size
+            if outcome.data is .Some(bytes) {
+                let written = bytes.len()
+                if write_atomically(output_path, move bytes) is .Err(msg) {
+                    return Report.failure(SQUISH_ERR_IO, msg)
+                }
+                status = SQUISH_OK
+                optimized_size = written
+            }
+            Report {
+                status,
+                input_format: outcome.input_format,
+                output_format: outcome.output_format,
+                width: outcome.width,
+                height: outcome.height,
+                original_size,
+                optimized_size,
+                elapsed_ms: 0,
+                message: outcome.note,
+            }
+        },
+        .Err(err) => {
+            Report {
+                status: err.status(),
+                input_format: detect_format(data.view_of()),
+                output_format: .Unknown,
+                width: 0,
+                height: 0,
+                original_size,
+                optimized_size: original_size,
+                elapsed_ms: 0,
+                message: .Some(err.message()),
+            }
+        },
+    }
+    let end_ns = std.perf.now_ns()
+    let elapsed_ms = if end_ns > start_ns { (end_ns - start_ns) / 1_000_000 } else { 0 }
+    Report { elapsed_ms, ..report }
+}
+
+priv fn write_atomically(path: str, move bytes: Vec<u8>) -> Result<(), str> needs { std.sys.Fs } {
+    let tmp = "${path}.squish-partial"
+    try {
+        std.sys.Fs.write(tmp, bytes)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        e => {
+            let _ = try { std.sys.Fs.remove(tmp)? }
+            return .Err("write failed: ${e}")
+        },
+    }
+    .Ok(())
+}

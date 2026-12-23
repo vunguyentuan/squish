@@ -1,0 +1,101 @@
+/// Just enough EXIF to keep photos upright after metadata is stripped.
+namespace squish
+
+/// Reads the orientation tag (0x0112) from an APP1 payload that starts with `Exif\0\0`.
+pub fn exif_orientation(app1: [u8]) -> Option<u16> {
+    if app1.len() < 14 { return .None }
+    if app1[0] != 'E' || app1[1] != 'x' || app1[2] != 'i' || app1[3] != 'f'
+        || app1[4] != 0 || app1[5] != 0
+    {
+        return .None
+    }
+    let tiff = app1[6..app1.len()]
+    let big_endian = if tiff[0] == 'M' && tiff[1] == 'M' {
+        true
+    } else if tiff[0] == 'I' && tiff[1] == 'I' {
+        false
+    } else {
+        return .None
+    }
+    let ifd = read_u32(tiff, 4, big_endian).to_u64()
+    if ifd + 2 > tiff.len() { return .None }
+    let count = read_u16(tiff, ifd, big_endian).to_u64()
+    for i in 0..count {
+        let entry = ifd + 2 + i * 12
+        if entry + 12 > tiff.len() { return .None }
+        let tag = read_u16(tiff, entry, big_endian)
+        if tag == 0x0112 {
+            return .Some(read_u16(tiff, entry + 8, big_endian))
+        }
+    }
+    .None
+}
+
+priv fn read_u16(buf: [u8], off: u64, big_endian: bool) -> u16 {
+    if big_endian {
+        std.bytes.load_u16_be(buf, off)
+    } else {
+        std.bytes.load_u16_le(buf, off)
+    }
+}
+
+priv fn read_u32(buf: [u8], off: u64, big_endian: bool) -> u32 {
+    if big_endian {
+        std.bytes.load_u32_be(buf, off)
+    } else {
+        std.bytes.load_u32_le(buf, off)
+    }
+}
+
+/// A 32-byte EXIF block carrying only the orientation tag.
+pub fn minimal_orientation_app1(orientation: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(32)
+    b.push_bytes(b"Exif\x00\x00MM\x00\x2a")
+    b.push_u32_be(8)
+    b.push_u16_be(1)
+    b.push_u16_be(0x0112)
+    b.push_u16_be(3)
+    b.push_u32_be(1)
+    b.push_u16_be(orientation)
+    b.push_u16_be(0)
+    b.push_u32_be(0)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Rotate/flip a tightly packed RGB/RGBA pixel buffer in-place (returns a new buffer)
+/// according to EXIF orientation 1..=8.
+pub fn apply_exif_orientation(pixels: [u8], w: u32, h: u32, bpp: u32, orientation: u16) -> (u32, u32, Vec<u8>) {
+    let wu = w.to_u64()
+    let hu = h.to_u64()
+    let bp = bpp.to_u64()
+    if orientation <= 1 || orientation > 8 || wu == 0 || hu == 0 {
+        let out: Vec<u8> = Vec.with_capacity(pixels.len())
+        out.push_bytes(pixels)
+        return (w, h, move out)
+    }
+    let swap = orientation >= 5 && orientation <= 8
+    let nw = if swap { hu } else { wu }
+    let nh = if swap { wu } else { hu }
+    let out: Vec<u8> = Vec.filled(nw * nh * bp, 0)
+    let dst = out.items.slice_mut(0, out.len())
+    for y in 0..hu {
+        for x in 0..wu {
+            let (nx, ny) = match orientation {
+                2 => (wu - 1 - x, y),
+                3 => (wu - 1 - x, hu - 1 - y),
+                4 => (x, hu - 1 - y),
+                5 => (y, x),
+                6 => (hu - 1 - y, x),
+                7 => (hu - 1 - y, wu - 1 - x),
+                8 => (y, wu - 1 - x),
+                _ => (x, y),
+            }
+            let src_off = (y * wu + x) * bp
+            let dst_off = (ny * nw + nx) * bp
+            for c in 0..bp {
+                dst[dst_off + c] = pixels[src_off + c]
+            }
+        }
+    }
+    (nw.to_u32(), nh.to_u32(), move out)
+}

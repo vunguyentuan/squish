@@ -1,0 +1,210 @@
+/// Zero-Unsafe token-based C ABI bindings to `c_shim/squish_ffi.c`
+/// (macOS ImageIO, vendored mozjpeg with GCD trellis, and libwebp/libwebpmux).
+namespace squish
+
+pub shareable extern service SquishSys {
+    fn tok_copy(token: u64, mut dst: [u8]) -> std.ffi.CSize = "squish_tok_copy"
+    fn tok_free(token: u64) = "squish_tok_free"
+
+    fn imageio_decode(
+        data: [u8],
+        mut out_px_tok: u64,
+        mut out_px_len: u64,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_has_alpha: u32,
+        mut out_icc_tok: u64,
+        mut out_icc_len: u64,
+    ) -> i32 = "squish_b_imageio_decode"
+
+    fn imageio_encode_avif(
+        pixels: [u8],
+        width: u32,
+        height: u32,
+        has_alpha: u32,
+        icc: [u8],
+        quality: u8,
+        mut out_tok: u64,
+        mut out_len: u64,
+    ) -> i32 = "squish_b_imageio_encode_avif"
+
+    fn webp_encode_rgb(
+        pixels: [u8],
+        width: u32,
+        height: u32,
+        has_alpha: u32,
+        lossless: u32,
+        quality: f32,
+        method: i32,
+        pass: i32,
+        mut out_tok: u64,
+        mut out_len: u64,
+    ) -> i32 = "squish_b_webp_encode_rgb"
+
+    fn webp_encode_yuv420(
+        y: [u8],
+        y_stride: std.ffi.CSize,
+        u: [u8],
+        u_stride: std.ffi.CSize,
+        v: [u8],
+        v_stride: std.ffi.CSize,
+        a: [u8],
+        a_stride: std.ffi.CSize,
+        width: u32,
+        height: u32,
+        quality: f32,
+        method: i32,
+        pass: i32,
+        mut out_tok: u64,
+        mut out_len: u64,
+    ) -> i32 = "squish_b_webp_encode_yuv420"
+
+    fn webp_anim_new(
+        width: u32,
+        height: u32,
+        lossless: u32,
+        quality: f32,
+        method: i32,
+        minimize_size: u32,
+    ) -> u64 = "squish_b_webp_anim_new"
+
+    fn webp_anim_add(
+        anim_tok: u64,
+        rgba: [u8],
+        timestamp_ms: i32,
+    ) -> i32 = "squish_b_webp_anim_add"
+
+    fn webp_anim_finish(
+        anim_tok: u64,
+        end_ms: i32,
+        mut out_tok: u64,
+        mut out_len: u64,
+    ) -> i32 = "squish_b_webp_anim_finish"
+
+    fn webp_anim_free(anim_tok: u64) = "squish_b_webp_anim_free"
+
+    fn jpeg_decode_pixels(
+        data: [u8],
+        mut out_px_tok: u64,
+        mut out_px_len: u64,
+        mut out_w: u32,
+        mut out_h: u32,
+        mut out_comps: u32,
+        mut out_m_tok: u64,
+        mut out_m_len: u64,
+    ) -> i32 = "squish_b_jpeg_decode_pixels"
+
+    fn jpeg_read_coefs(
+        data: [u8],
+        save_markers: u32,
+        mut out_m_tok: u64,
+        mut out_m_len: u64,
+    ) -> u64 = "squish_b_jpeg_read_coefs"
+
+    fn jpeg_quantize(
+        pixels: [u8],
+        width: u32,
+        height: u32,
+        components: u32,
+        quality: u8,
+        full_chroma: u32,
+    ) -> u64 = "squish_b_jpeg_quantize"
+
+    fn jpeg_coefs_components(tok: u64) -> u32 = "squish_b_jpeg_coefs_components"
+    fn jpeg_coefs_is_ycbcr(tok: u64) -> u32 = "squish_b_jpeg_coefs_is_ycbcr"
+    fn jpeg_coefs_free(tok: u64) = "squish_b_jpeg_coefs_free"
+
+    fn jpeg_encode_scan(
+        coefs_tok: u64,
+        comps_in_scan: i32,
+        c0: i32,
+        c1: i32,
+        c2: i32,
+        ss: i32,
+        se: i32,
+        ah: i32,
+        al: i32,
+        markers: [u8],
+        mut out_tok: u64,
+        mut out_len: u64,
+    ) -> i32 = "squish_b_jpeg_encode_scan"
+
+    fn jpeg_transcode_fallback(
+        data: [u8],
+        keep_metadata: u32,
+        keep_icc: u32,
+        orientation_app1: [u8],
+        mut out_tok: u64,
+        mut out_len: u64,
+    ) -> i32 = "squish_b_jpeg_transcode_fallback"
+
+    fn jpeg_compress_fallback(
+        pixels: [u8],
+        width: u32,
+        height: u32,
+        components: u32,
+        quality: u8,
+        markers: [u8],
+        mut out_tok: u64,
+        mut out_len: u64,
+    ) -> i32 = "squish_b_jpeg_compress_fallback"
+
+    fn cpu_count() -> u32 = "squish_cpu_count"
+}
+
+/// Copies a C buffer identified by `(tok, len)` into a Blood `Vec<u8>` and frees `tok`.
+pub fn take_tok(tok: u64, len: u64) -> Vec<u8> needs { SquishSys } {
+    if tok == 0 { return [] }
+    defer SquishSys.tok_free(tok)
+    if len == 0 { return [] }
+    let out: Vec<u8> = Vec.filled(len, 0)
+    let _ = SquishSys.tok_copy(tok, mut out.items.slice_mut(0, len))
+    move out
+}
+
+pub fn imageio_decode_bytes(data: [u8]) -> Raster needs { SquishSys } fails { EngineError } {
+    let px_tok: u64 = 0
+    let px_len: u64 = 0
+    let w: u32 = 0
+    let h: u32 = 0
+    let has_alpha: u32 = 0
+    let icc_tok: u64 = 0
+    let icc_len: u64 = 0
+    let rc = SquishSys.imageio_decode(
+        data, mut px_tok, mut px_len, mut w, mut h, mut has_alpha, mut icc_tok, mut icc_len
+    )
+    if rc != 0 {
+        if px_tok != 0 { SquishSys.tok_free(px_tok) }
+        if icc_tok != 0 { SquishSys.tok_free(icc_tok) }
+        fail EngineError.Decode { msg: "macOS couldn't decode this image" }
+    }
+    let pixels = take_tok(px_tok, px_len)
+    let icc = take_tok(icc_tok, icc_len)
+    Raster {
+        width: w,
+        height: h,
+        has_alpha: has_alpha != 0,
+        pixels: move pixels,
+        icc: move icc,
+    }
+}
+
+pub fn imageio_encode_avif_bytes(raster: view Raster, icc: [u8], quality: u8) -> Vec<u8> needs { SquishSys } fails { EngineError } {
+    let tok: u64 = 0
+    let len: u64 = 0
+    let rc = SquishSys.imageio_encode_avif(
+        raster.pixels.view_of(),
+        raster.width,
+        raster.height,
+        if raster.has_alpha { 1 } else { 0 },
+        icc,
+        clamp_quality(quality),
+        mut tok,
+        mut len,
+    )
+    if rc != 0 || tok == 0 {
+        if tok != 0 { SquishSys.tok_free(tok) }
+        fail EngineError.Encode { msg: "macOS couldn't encode AVIF" }
+    }
+    take_tok(tok, len)
+}

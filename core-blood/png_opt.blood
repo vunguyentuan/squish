@@ -1,0 +1,757 @@
+/// Pure-Blood PNG optimizer:
+/// - Chunk stripper (metadata stripping, optional iCCP preservation, APNG-safe)
+/// - Transparent pixel RGB zeroing (lossy)
+/// - Median-cut palette quantization (up to 256 colors) with Floyd-Steinberg dithering (lossy)
+/// - Adaptive PNG row filter selection (None/Sub/Up/Average/Paeth) + `std.compress.deflate`
+namespace squish
+
+priv fn png_eq4(data: [u8], pos: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    pos + 4 <= data.len()
+        && data[pos] == a && data[pos + 1] == b && data[pos + 2] == c && data[pos + 3] == d
+}
+
+priv fn png_write_chunk(mut out: std.bytes.Bytes, name: [u8], body: [u8]) {
+    out.push_u32_be(body.len().to_u32())
+    let crc_start = out.len()
+    out.push_bytes(name)
+    out.push_bytes(body)
+    let crc = std.hash.crc32(out.view_of()[crc_start..out.len()])
+    out.push_u32_be(crc)
+}
+
+priv fn is_safe_chunk(data: [u8], pos: u64, keep_icc: bool) -> bool {
+    if png_eq4(data, pos, 'I', 'H', 'D', 'R')
+        || png_eq4(data, pos, 'P', 'L', 'T', 'E')
+        || png_eq4(data, pos, 't', 'R', 'N', 'S')
+        || png_eq4(data, pos, 'I', 'D', 'A', 'T')
+        || png_eq4(data, pos, 'I', 'E', 'N', 'D')
+        || png_eq4(data, pos, 'c', 'H', 'R', 'M')
+        || png_eq4(data, pos, 'g', 'A', 'M', 'A')
+        || png_eq4(data, pos, 's', 'R', 'G', 'B')
+        || png_eq4(data, pos, 's', 'B', 'I', 'T')
+        || png_eq4(data, pos, 'p', 'H', 'Y', 's')
+        || png_eq4(data, pos, 'a', 'c', 'T', 'L')
+        || png_eq4(data, pos, 'f', 'c', 'T', 'L')
+        || png_eq4(data, pos, 'f', 'd', 'A', 'T')
+    {
+        return true
+    }
+    if keep_icc && png_eq4(data, pos, 'i', 'C', 'C', 'P') { return true }
+    false
+}
+
+/// Strips non-essential PNG chunks without decoding pixels (APNG-safe).
+priv fn strip_png_chunks(data: [u8], settings: Settings) -> Vec<u8> {
+    if data.len() < 16 {
+        let copy: Vec<u8> = Vec.with_capacity(data.len())
+        copy.push_bytes(data)
+        return move copy
+    }
+    let keep_meta = !settings.strip_metadata
+    let keep_icc = settings.keep_color_profile || keep_meta
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    out.push_bytes(data[0..8])
+    let pos: u64 = 8
+    while pos + 12 <= data.len() {
+        let len = std.bytes.load_u32_be(data, pos).to_u64()
+        let name_pos = pos + 4
+        let body_start = pos + 8
+        if len > data.len() - body_start { break }
+        let body_end = body_start + len
+        if body_end + 4 > data.len() { break }
+        if keep_meta || is_safe_chunk(data, name_pos, keep_icc) {
+            out.push_bytes(data[pos..body_end + 4])
+        }
+        let is_iend = png_eq4(data, name_pos, 'I', 'E', 'N', 'D')
+        pos = body_end + 4
+        if is_iend { break }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn paeth_pred(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c
+    let pa = if p >= a { p - a } else { a - p }
+    let pb = if p >= b { p - b } else { b - p }
+    let pc = if p >= c { p - c } else { c - p }
+    if pa <= pb && pa <= pc {
+        a.to_u8()
+    } else if pb <= pc {
+        b.to_u8()
+    } else {
+        c.to_u8()
+    }
+}
+
+/// Applies adaptive row filtering (sum-of-abs-diffs heuristic across 0..=4) to `raw` scanlines.
+@overflow(wrap)
+priv fn filter_scanlines(raw: [u8], h: u64, row_bytes: u64, bpp: u64, force_filter: i32) -> Vec<u8> {
+    let stride = row_bytes + 1
+    let out: Vec<u8> = Vec.filled(h * stride, 0)
+    let dst = out.items.slice_mut(0, h * stride)
+    let cand: Vec<u8> = Vec.filled(row_bytes, 0)
+    let cb = cand.items.slice_mut(0, row_bytes)
+
+    for y in 0..h {
+        let src_off = y * row_bytes
+        let dst_off = y * stride
+        let has_prev = y > 0
+        let prev_off = if has_prev { (y - 1) * row_bytes } else { 0 }
+
+        if force_filter >= 0 {
+            let f = force_filter.to_u8()
+            dst[dst_off] = f
+            for x in 0..row_bytes {
+                let cur = raw[src_off + x]
+                let a: u8 = if x >= bpp { raw[src_off + x - bpp] } else { 0 }
+                let b: u8 = if has_prev { raw[prev_off + x] } else { 0 }
+                let c: u8 = if has_prev && x >= bpp { raw[prev_off + x - bpp] } else { 0 }
+                let pred: u8 = match f {
+                    1 => a,
+                    2 => b,
+                    3 => ((a.to_u32() + b.to_u32()) >> 1).to_u8(),
+                    4 => paeth_pred(a.to_i32(), b.to_i32(), c.to_i32()),
+                    _ => 0,
+                }
+                dst[dst_off + 1 + x] = cur.wrapping_sub(pred)
+            }
+            continue
+        }
+
+        let best_score: u64 = std.u64.MAX
+        for fi in 0..5u8 {
+            let score: u64 = 0
+            for x in 0..row_bytes {
+                let cur = raw[src_off + x]
+                let a: u8 = if x >= bpp { raw[src_off + x - bpp] } else { 0 }
+                let b: u8 = if has_prev { raw[prev_off + x] } else { 0 }
+                let c: u8 = if has_prev && x >= bpp { raw[prev_off + x - bpp] } else { 0 }
+                let pred: u8 = match fi {
+                    1 => a,
+                    2 => b,
+                    3 => ((a.to_u32() + b.to_u32()) >> 1).to_u8(),
+                    4 => paeth_pred(a.to_i32(), b.to_i32(), c.to_i32()),
+                    _ => 0,
+                }
+                let d = cur.wrapping_sub(pred)
+                let mag = if d <= 128 { d.to_u64() } else { (256 - d.to_u32()).to_u64() }
+                score += mag
+                cb[x] = d
+            }
+            if score < best_score {
+                best_score = score
+                dst[dst_off] = fi
+                for x in 0..row_bytes {
+                    dst[dst_off + 1 + x] = cb[x]
+                }
+            }
+        }
+    }
+    move out
+}
+
+priv fn deflate_level_for_effort(effort: u8) -> u8 {
+    match clamp_effort(effort) {
+        0 => 6,
+        1 => 8,
+        _ => 9,
+    }
+}
+
+priv fn encode_png_with_filters(
+    w: u32, h: u32, bit_depth: u8, color_type: u8,
+    plte: [u8], trns: [u8], icc: [u8],
+    raw: [u8], bpp: u64, settings: Settings,
+) -> Vec<u8> {
+    let level = deflate_level_for_effort(settings.effort)
+    let row_bytes = raw.len() / h.to_u64()
+    let best_z: Vec<u8> = []
+    let scratch = std.compress.deflate.CompressScratch.new()
+
+    // Effort 0: adaptive filter (1 deflate pass). Effort 1/2: try adaptive + None + Sub/Paeth.
+    let try_modes: Vec<i32> = match clamp_effort(settings.effort) {
+        0 => [-1],
+        1 => [-1, 0],
+        _ => [-1, 0, 1, 2, 4],
+    }
+    for m in try_modes.view_of() {
+        let filtered = filter_scanlines(raw, h.to_u64(), row_bytes, bpp, m)
+        let z: Vec<u8> = Vec.with_capacity(filtered.len() / 2 + 64)
+        let _ = std.compress.deflate.deflate_zlib_level_with_scratch_into(filtered.view_of(), level, mut scratch, mut z)
+        if best_z.len() == 0 || z.len() < best_z.len() {
+            best_z = move z
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(best_z.len() + plte.len() + trns.len() + icc.len() + 128)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+
+    let ihdr = std.bytes.Bytes.with_capacity(13)
+    ihdr.push_u32_be(w)
+    ihdr.push_u32_be(h)
+    ihdr.push_byte(bit_depth)
+    ihdr.push_byte(color_type)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    ihdr.push_byte(0)
+    png_write_chunk(mut out, b"IHDR", ihdr.view_of())
+
+    if icc.len() > 0 && (settings.keep_color_profile || !settings.strip_metadata) {
+        let iccp = std.bytes.Bytes.with_capacity(icc.len() + 32)
+        iccp.push_bytes(b"ICC Profile\x00\x00")
+        let icc_z: Vec<u8> = std.compress.deflate.deflate_zlib_level(icc, 6)
+        iccp.push_bytes(icc_z.view_of())
+        png_write_chunk(mut out, b"iCCP", iccp.view_of())
+    }
+    if plte.len() > 0 {
+        png_write_chunk(mut out, b"PLTE", plte)
+    }
+    if trns.len() > 0 {
+        png_write_chunk(mut out, b"tRNS", trns)
+    }
+    png_write_chunk(mut out, b"IDAT", best_z.view_of())
+    png_write_chunk(mut out, b"IEND", b"")
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Checks if every pixel in straight RGBA8 has at most 256 unique RGBA colors.
+/// Returns `Some((plte_rgb, trns_alpha, indices))` for exact lossless indexed encoding.
+priv fn try_exact_palette(rgba: [u8], npix: u64) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let seen: Map<u32, u8> = Map.new()
+    let colors: Vec<u32> = Vec.with_capacity(256)
+    let indices: Vec<u8> = Vec.filled(npix, 0)
+    let idxd = indices.items.slice_mut(0, npix)
+    for i in 0..npix {
+        let p = i * 4
+        let a = rgba[p + 3]
+        // Fully transparent pixels collapse to one entry.
+        let key: u32 = if a == 0 {
+            0
+        } else {
+            (rgba[p].to_u32() << 24)
+                | (rgba[p + 1].to_u32() << 16)
+                | (rgba[p + 2].to_u32() << 8)
+                | a.to_u32()
+        }
+        match seen.lookup(key) {
+            .Some(idx) => { idxd[i] = idx },
+            .None => {
+                if colors.len() >= 256 { return .None }
+                let idx = colors.len().to_u8()
+                seen.insert(key, idx)
+                colors.push(key)
+                idxd[i] = idx
+            },
+        }
+    }
+    let plte: Vec<u8> = Vec.with_capacity(colors.len() * 3)
+    let trns: Vec<u8> = Vec.with_capacity(colors.len())
+    for c in colors.view_of() {
+        plte.push(((c >> 24) & 0xFF).to_u8())
+        plte.push(((c >> 16) & 0xFF).to_u8())
+        plte.push(((c >> 8) & 0xFF).to_u8())
+        trns.push((c & 0xFF).to_u8())
+    }
+    while trns.len() > 0 && trns[trns.len() - 1] == 255 {
+        let _ = try { trns.pop()? }
+    }
+    .Some((move plte, move trns, move indices))
+}
+
+@derive(Copy)
+priv struct QBox {
+    start: u64,
+    end: u64,
+    r_min: u8, r_max: u8,
+    g_min: u8, g_max: u8,
+    b_min: u8, b_max: u8,
+    a_min: u8, a_max: u8,
+    count: u64,
+    spread: u32,
+}
+
+@derive(Copy)
+priv struct QEntry {
+    r: u8, g: u8, b: u8, a: u8,
+    count: u32,
+}
+
+priv fn qbox_compute(entries: [QEntry], start: u64, end: u64) -> QBox {
+    let r_min: u8 = 255; let r_max: u8 = 0
+    let g_min: u8 = 255; let g_max: u8 = 0
+    let b_min: u8 = 255; let b_max: u8 = 0
+    let a_min: u8 = 255; let a_max: u8 = 0
+    let count: u64 = 0
+    for i in start..end {
+        let e = entries[i]
+        if e.r < r_min { r_min = e.r }
+        if e.r > r_max { r_max = e.r }
+        if e.g < g_min { g_min = e.g }
+        if e.g > g_max { g_max = e.g }
+        if e.b < b_min { b_min = e.b }
+        if e.b > b_max { b_max = e.b }
+        if e.a < a_min { a_min = e.a }
+        if e.a > a_max { a_max = e.a }
+        count += e.count.to_u64()
+    }
+    let dr = (r_max - r_min).to_u32()
+    let dg = (g_max - g_min).to_u32()
+    let db = (b_max - b_min).to_u32()
+    let da = (a_max - a_min).to_u32()
+    let m1 = if dr > dg { dr } else { dg }
+    let m2 = if db > da { db } else { da }
+    let spread = if m1 > m2 { m1 } else { m2 }
+    QBox { start, end, r_min, r_max, g_min, g_max, b_min, b_max, a_min, a_max, count, spread }
+}
+
+priv fn channel_of(e: QEntry, ch: u8) -> u8 {
+    match ch {
+        0 => e.r,
+        1 => e.g,
+        2 => e.b,
+        _ => e.a,
+    }
+}
+
+/// Pure-Blood median-cut palette quantizer (up to `max_colors` colors) with optional dithering
+/// and a quality gate (returns `None` when MSE exceeds the target quality floor, matching libimagequant).
+priv fn quantize_rgba(rgba: [u8], w: u64, h: u64, max_colors: u64, dither: bool, min_psnr_x10: u64) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let npix = w * h
+    // Build 5-5-5-5 quantized color histogram via Map (fast & bounded).
+    let hist: Map<u32, u32> = Map.new()
+    // Subsample large images slightly for histogram construction speed.
+    let step: u64 = if npix > 1_000_000 { 2 } else { 1 }
+    let i: u64 = 0
+    while i < npix {
+        let p = i * 4
+        let r = rgba[p]
+        let g = rgba[p + 1]
+        let b = rgba[p + 2]
+        let a = rgba[p + 3]
+        let key: u32 = if a == 0 {
+            0
+        } else {
+            ((r.to_u32() >> 3) << 15)
+                | ((g.to_u32() >> 3) << 10)
+                | ((b.to_u32() >> 3) << 5)
+                | (a.to_u32() >> 3)
+        }
+        match hist.lookup(key) {
+            .Some(c) => hist.insert(key, c + 1),
+            .None => hist.insert(key, 1),
+        }
+        i += step
+    }
+
+    let entries: Vec<QEntry> = Vec.with_capacity(hist.len())
+    let sums_r: Map<u32, u64> = Map.new()
+    let sums_g: Map<u32, u64> = Map.new()
+    let sums_b: Map<u32, u64> = Map.new()
+    let sums_a: Map<u32, u64> = Map.new()
+    let _ = sums_r; let _ = sums_g; let _ = sums_b; let _ = sums_a
+    hist.for_each { k, c =>
+        let r = (((k >> 15) & 31) << 3).to_u8()
+        let g = (((k >> 10) & 31) << 3).to_u8()
+        let b = (((k >> 5) & 31) << 3).to_u8()
+        let a = ((k & 31) << 3).to_u8()
+        let r8 = if r == 248 { 255 } else { r + 4 }
+        let g8 = if g == 248 { 255 } else { g + 4 }
+        let b8 = if b == 248 { 255 } else { b + 4 }
+        let a8 = if a == 248 { 255 } else { if a == 4 { 0 } else { a + 4 } }
+        if k == 0 {
+            entries.push(QEntry { r: 0, g: 0, b: 0, a: 0, count: c })
+        } else {
+            entries.push(QEntry { r: r8, g: g8, b: b8, a: a8, count: c })
+        }
+    }
+
+    if entries.len() == 0 {
+        return .Some(([0, 0, 0], [0], Vec.filled(npix, 0)))
+    }
+
+    let boxes: Vec<QBox> = [qbox_compute(entries.view_of(), 0, entries.len())]
+    while boxes.len() < max_colors {
+        // Pick box with largest spread * count heuristic.
+        let best_idx: Option<u64> = .None
+        let best_score: u64 = 0
+        for bi in 0..boxes.len() {
+            let bx = boxes[bi]
+            if bx.end - bx.start <= 1 || bx.spread == 0 { continue }
+            let score = bx.spread.to_u64() * bx.spread.to_u64() * (bx.count + 1)
+            if score > best_score {
+                best_score = score
+                best_idx = .Some(bi)
+            }
+        }
+        let .Some(idx) = best_idx else { break }
+        let bx = boxes[idx]
+        let dr = (bx.r_max - bx.r_min).to_u32()
+        let dg = (bx.g_max - bx.g_min).to_u32()
+        let db = (bx.b_max - bx.b_min).to_u32()
+        let da = (bx.a_max - bx.a_min).to_u32()
+        let ch: u8 = if da >= dr && da >= dg && da >= db {
+            3
+        } else if dg >= dr && dg >= db {
+            1
+        } else if dr >= db {
+            0
+        } else {
+            2
+        }
+        // Sort slice by chosen channel (simple counting sort 0..256: O(n), super fast!).
+        let counts: Vec<u64> = Vec.filled(256, 0)
+        for j in bx.start..bx.end {
+            let v = channel_of(entries[j], ch).to_u64()
+            counts[v] += 1
+        }
+        let offsets: Vec<u64> = Vec.filled(256, 0)
+        let running: u64 = 0
+        for v in 0..256u64 {
+            offsets[v] = running
+            running += counts[v]
+        }
+        let sorted: Vec<QEntry> = Vec.filled(bx.end - bx.start, QEntry { r: 0, g: 0, b: 0, a: 0, count: 0 })
+        for j in bx.start..bx.end {
+            let e = entries[j]
+            let v = channel_of(e, ch).to_u64()
+            sorted[offsets[v]] = e
+            offsets[v] += 1
+        }
+        for k in 0..sorted.len() {
+            entries[bx.start + k] = sorted[k]
+        }
+        // Split at weighted median.
+        let half = bx.count / 2
+        let acc: u64 = 0
+        let mid = bx.start + 1
+        for j in bx.start..bx.end {
+            acc += entries[j].count.to_u64()
+            if acc >= half && j + 1 < bx.end {
+                mid = j + 1
+                break
+            }
+        }
+        boxes[idx] = qbox_compute(entries.view_of(), bx.start, mid)
+        boxes.push(qbox_compute(entries.view_of(), mid, bx.end))
+    }
+
+    // Build palette from weighted average of each box.
+    let ncolors = boxes.len()
+    let pr: Vec<u8> = Vec.with_capacity(ncolors)
+    let pg: Vec<u8> = Vec.with_capacity(ncolors)
+    let pb: Vec<u8> = Vec.with_capacity(ncolors)
+    let pa: Vec<u8> = Vec.with_capacity(ncolors)
+    for bx in boxes.view_of() {
+        let sr: u64 = 0; let sg: u64 = 0; let sb: u64 = 0; let sa: u64 = 0; let sc: u64 = 0
+        for j in bx.start..bx.end {
+            let e = entries[j]
+            let c = e.count.to_u64()
+            sr += e.r.to_u64() * c
+            sg += e.g.to_u64() * c
+            sb += e.b.to_u64() * c
+            sa += e.a.to_u64() * c
+            sc += c
+        }
+        if sc == 0 {
+            pr.push(0); pg.push(0); pb.push(0); pa.push(255)
+        } else {
+            let alpha = ((sa + sc / 2) / sc).to_u8()
+            if alpha < 8 {
+                pr.push(0); pg.push(0); pb.push(0); pa.push(0)
+            } else {
+                pr.push(((sr + sc / 2) / sc).to_u8())
+                pg.push(((sg + sc / 2) / sc).to_u8())
+                pb.push(((sb + sc / 2) / sc).to_u8())
+                pa.push(if alpha > 250 { 255 } else { alpha })
+            }
+        }
+    }
+
+    let indices: Vec<u8> = Vec.filled(npix, 0)
+    let idxd = indices.items.slice_mut(0, npix)
+    let cache: Map<u32, u8> = Map.new()
+
+    if !dither {
+        for i in 0..npix {
+            let p = i * 4
+            let r = rgba[p].to_i32()
+            let g = rgba[p + 1].to_i32()
+            let b = rgba[p + 2].to_i32()
+            let a = rgba[p + 3].to_i32()
+            let key: u32 = ((r.to_u32() >> 2) << 18) | ((g.to_u32() >> 2) << 12) | ((b.to_u32() >> 2) << 6) | (a.to_u32() >> 2)
+            match cache.lookup(key) {
+                .Some(idx) => { idxd[i] = idx },
+                .None => {
+                    let best: u8 = 0
+                    let best_d: i32 = 2_000_000_000
+                    for k in 0..ncolors {
+                        let dr = r - pr[k].to_i32()
+                        let dg = g - pg[k].to_i32()
+                        let db = b - pb[k].to_i32()
+                        let da = a - pa[k].to_i32()
+                        let d = dr * dr * 2 + dg * dg * 4 + db * db + da * da * 3
+                        if d < best_d {
+                            best_d = d
+                            best = k.to_u8()
+                            if d == 0 { break }
+                        }
+                    }
+                    cache.insert(key, best)
+                    idxd[i] = best
+                },
+            }
+        }
+    } else {
+        // Floyd-Steinberg dithering with two rolling error rows.
+        let rw = w + 2
+        let cur_r: Vec<i32> = Vec.filled(rw, 0)
+        let cur_g: Vec<i32> = Vec.filled(rw, 0)
+        let cur_b: Vec<i32> = Vec.filled(rw, 0)
+        let cur_a: Vec<i32> = Vec.filled(rw, 0)
+        let nxt_r: Vec<i32> = Vec.filled(rw, 0)
+        let nxt_g: Vec<i32> = Vec.filled(rw, 0)
+        let nxt_b: Vec<i32> = Vec.filled(rw, 0)
+        let nxt_a: Vec<i32> = Vec.filled(rw, 0)
+        for y in 0..h {
+            for x in 0..w {
+                let idx_px = y * w + x
+                let p = idx_px * 4
+                let ex = x + 1
+                let r = clamp_i32(rgba[p].to_i32() + (cur_r[ex] >> 4), 0, 255)
+                let g = clamp_i32(rgba[p + 1].to_i32() + (cur_g[ex] >> 4), 0, 255)
+                let b = clamp_i32(rgba[p + 2].to_i32() + (cur_b[ex] >> 4), 0, 255)
+                let a = clamp_i32(rgba[p + 3].to_i32() + (cur_a[ex] >> 4), 0, 255)
+
+                let best: u8 = 0
+                let best_d: i32 = 2_000_000_000
+                let key: u32 = ((r.to_u32() >> 2) << 18) | ((g.to_u32() >> 2) << 12) | ((b.to_u32() >> 2) << 6) | (a.to_u32() >> 2)
+                match cache.lookup(key) {
+                    .Some(ci) => { best = ci },
+                    .None => {
+                        for k in 0..ncolors {
+                            let dr = r - pr[k].to_i32()
+                            let dg = g - pg[k].to_i32()
+                            let db = b - pb[k].to_i32()
+                            let da = a - pa[k].to_i32()
+                            let d = dr * dr * 2 + dg * dg * 4 + db * db + da * da * 3
+                            if d < best_d {
+                                best_d = d
+                                best = k.to_u8()
+                                if d == 0 { break }
+                            }
+                        }
+                        cache.insert(key, best)
+                    },
+                }
+                idxd[idx_px] = best
+                let bi = best.to_u64()
+                let er = r - pr[bi].to_i32()
+                let eg = g - pg[bi].to_i32()
+                let eb = b - pb[bi].to_i32()
+                let ea = a - pa[bi].to_i32()
+                cur_r[ex + 1] += er * 7; cur_g[ex + 1] += eg * 7; cur_b[ex + 1] += eb * 7; cur_a[ex + 1] += ea * 7
+                nxt_r[ex - 1] += er * 3; nxt_g[ex - 1] += eg * 3; nxt_b[ex - 1] += eb * 3; nxt_a[ex - 1] += ea * 3
+                nxt_r[ex] += er * 5;     nxt_g[ex] += eg * 5;     nxt_b[ex] += eb * 5;     nxt_a[ex] += ea * 5
+                nxt_r[ex + 1] += er;     nxt_g[ex + 1] += eg;     nxt_b[ex + 1] += eb;     nxt_a[ex + 1] += ea
+            }
+            for x in 0..rw {
+                cur_r[x] = nxt_r[x]; nxt_r[x] = 0
+                cur_g[x] = nxt_g[x]; nxt_g[x] = 0
+                cur_b[x] = nxt_b[x]; nxt_b[x] = 0
+                cur_a[x] = nxt_a[x]; nxt_a[x] = 0
+            }
+        }
+    }
+
+    // Check quantization quality (mean squared error across sampled/all pixels) before accepting.
+    // Prevents crushing noisy photographic PNGs below the requested quality floor.
+    if min_psnr_x10 > 0 && npix > 0 {
+        let sse: u64 = 0
+        let sample_step: u64 = if npix > 200_000 { 4 } else { 1 }
+        let samples: u64 = 0
+        let si: u64 = 0
+        while si < npix {
+            let p = si * 4
+            let k = idxd[si].to_u64()
+            let dr = rgba[p].to_i32() - pr[k].to_i32()
+            let dg = rgba[p + 1].to_i32() - pg[k].to_i32()
+            let db = rgba[p + 2].to_i32() - pb[k].to_i32()
+            let da = rgba[p + 3].to_i32() - pa[k].to_i32()
+            sse += (dr * dr + dg * dg + db * db + da * da).to_u64()
+            samples += 4
+            si += sample_step
+        }
+        // Threshold in MSE * 100 matching PSNR floor:
+        //   32 dB -> MSE <= 41.0, 34 dB -> MSE <= 25.9, 36 dB -> MSE <= 16.3, 38 dB -> MSE <= 10.3
+        let max_mse_x100: u64 = if min_psnr_x10 >= 400 {
+            650
+        } else if min_psnr_x10 >= 380 {
+            1030
+        } else if min_psnr_x10 >= 360 {
+            1630
+        } else if min_psnr_x10 >= 340 {
+            2590
+        } else {
+            4100
+        }
+        if samples > 0 && (sse * 100) / samples > max_mse_x100 {
+            return .None
+        }
+    }
+
+    let plte: Vec<u8> = Vec.with_capacity(ncolors * 3)
+    let trns: Vec<u8> = Vec.with_capacity(ncolors)
+    for k in 0..ncolors {
+        plte.push(pr[k]); plte.push(pg[k]); plte.push(pb[k])
+        trns.push(pa[k])
+    }
+    while trns.len() > 0 && trns[trns.len() - 1] == 255 {
+        let _ = try { trns.pop()? }
+    }
+    .Some((move plte, move trns, move indices))
+}
+
+@inline(always)
+priv fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+priv fn zero_transparent_rgb(mut rgba: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= rgba.len() {
+        if rgba[i + 3] == 0 {
+            rgba[i] = 0
+            rgba[i + 1] = 0
+            rgba[i + 2] = 0
+        }
+        i += 4
+    }
+}
+
+priv fn png_optimize_lossless_inner(data: [u8], settings: Settings) -> Vec<u8> {
+    let stripped = strip_png_chunks(data, settings)
+    if is_animated_png(data) {
+        return move stripped
+    }
+    let img = image.decode(data, image.Caps.default()) catch {
+        _ => return move stripped
+    }
+    let w = img.w
+    let h = img.h
+    let npix = w.to_u64() * h.to_u64()
+    let has_alpha = rgba_has_transparency(img.pixels.view_of())
+    let icc = png_icc_profile(data)
+
+    let reenc = if npix > 0 {
+        match try_exact_palette(img.pixels.view_of(), npix) {
+            .Some((plte, trns, indices)) => {
+                encode_png_with_filters(w, h, 8, 3, plte.view_of(), trns.view_of(), icc.view_of(), indices.view_of(), 1, settings)
+            },
+            .None => {
+                if has_alpha {
+                    encode_png_with_filters(w, h, 8, 6, b"", b"", icc.view_of(), img.pixels.view_of(), 4, settings)
+                } else {
+                    let rgb = rgba_to_rgb(img.pixels.view_of(), w, h)
+                    encode_png_with_filters(w, h, 8, 2, b"", b"", icc.view_of(), rgb.view_of(), 3, settings)
+                }
+            },
+        }
+    } else {
+        return move stripped
+    }
+    if reenc.len() < stripped.len() { move reenc } else { move stripped }
+}
+
+/// Optimizes an existing PNG file's bytes.
+pub fn png_optimize(data: [u8], settings: Settings) -> Vec<u8> fails { EngineError } {
+    if settings.lossless || is_animated_png(data) {
+        return png_optimize_lossless_inner(data, settings)
+    }
+    let img = image.decode(data, image.Caps.default()) catch {
+        _ => return strip_png_chunks(data, settings)
+    }
+    let w = img.w
+    let h = img.h
+    let npix = w.to_u64() * h.to_u64()
+    let icc = png_icc_profile(data)
+    let rgba = move img.pixels
+    zero_transparent_rgb(mut rgba.items.slice_mut(0, rgba.len()))
+
+    // Try exact palette first (lossless, often huge win for UI screenshots!).
+    let lossy = match try_exact_palette(rgba.view_of(), npix) {
+        .Some((plte, trns, indices)) => {
+            encode_png_with_filters(w, h, 8, 3, plte.view_of(), trns.view_of(), icc.view_of(), indices.view_of(), 1, settings)
+        },
+        .None => {
+            let q = clamp_quality(settings.quality)
+            let max_colors: u64 = if q >= 95 { 256 } else if q >= 75 { 256 } else { std.num.max<u64>(64, (q.to_u64() * 256) / 80) }
+            let dither = q >= 40
+            // Quality floor matching libimagequant's set_quality(q-20, q).
+            let min_psnr_x10: u64 = if q >= 90 { 380 } else if q >= 75 { 340 } else if q >= 60 { 320 } else { 0 }
+            match quantize_rgba(rgba.view_of(), w.to_u64(), h.to_u64(), max_colors, dither, min_psnr_x10) {
+                .Some((plte, trns, indices)) => {
+                    encode_png_with_filters(w, h, 8, 3, plte.view_of(), trns.view_of(), icc.view_of(), indices.view_of(), 1, settings)
+                },
+                .None => {
+                    return png_optimize_lossless_inner(data, settings)
+                },
+            }
+        },
+    }
+    // Same guard as Rust Squish: if lossy isn't at least 10% smaller, also try lossless and pick smaller.
+    if lossy.len().to_f64() > data.len().to_f64() * 0.9 {
+        let ll = png_optimize_lossless_inner(data, settings)
+        if ll.len() <= lossy.len() { return move ll }
+    }
+    move lossy
+}
+
+/// Encodes a decoded Raster directly to optimized PNG.
+pub fn png_encode_raster(raster: view Raster, settings: Settings) -> Vec<u8> fails { EngineError } {
+    let rgba = if raster.has_alpha {
+        let copy: Vec<u8> = Vec.with_capacity(raster.pixels.len())
+        copy.push_bytes(raster.pixels.view_of())
+        move copy
+    } else {
+        rgb_to_rgba(raster.pixels.view_of(), raster.width, raster.height)
+    }
+    let w = raster.width
+    let h = raster.height
+    let npix = w.to_u64() * h.to_u64()
+    if !settings.lossless {
+        zero_transparent_rgb(mut rgba.items.slice_mut(0, rgba.len()))
+        match try_exact_palette(rgba.view_of(), npix) {
+            .Some((plte, trns, indices)) => {
+                return encode_png_with_filters(w, h, 8, 3, plte.view_of(), trns.view_of(), raster.icc.view_of(), indices.view_of(), 1, settings)
+            },
+            .None => {
+                match quantize_rgba(rgba.view_of(), w.to_u64(), h.to_u64(), 256, true, 340) {
+                    .Some((plte, trns, indices)) => {
+                        return encode_png_with_filters(w, h, 8, 3, plte.view_of(), trns.view_of(), raster.icc.view_of(), indices.view_of(), 1, settings)
+                    },
+                    .None => {
+                        if raster.has_alpha {
+                            return encode_png_with_filters(w, h, 8, 6, b"", b"", raster.icc.view_of(), rgba.view_of(), 4, settings)
+                        } else {
+                            return encode_png_with_filters(w, h, 8, 2, b"", b"", raster.icc.view_of(), raster.pixels.view_of(), 3, settings)
+                        }
+                    },
+                }
+            },
+        }
+    }
+    match try_exact_palette(rgba.view_of(), npix) {
+        .Some((plte, trns, indices)) => {
+            encode_png_with_filters(w, h, 8, 3, plte.view_of(), trns.view_of(), raster.icc.view_of(), indices.view_of(), 1, settings)
+        },
+        .None => {
+            if raster.has_alpha {
+                encode_png_with_filters(w, h, 8, 6, b"", b"", raster.icc.view_of(), rgba.view_of(), 4, settings)
+            } else {
+                encode_png_with_filters(w, h, 8, 2, b"", b"", raster.icc.view_of(), raster.pixels.view_of(), 3, settings)
+            }
+        },
+    }
+}

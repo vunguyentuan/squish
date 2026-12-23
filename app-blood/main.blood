@@ -1,0 +1,307 @@
+/// Squish native macOS app written in Blood (`pkg/ui` Metal GPU renderer + `squish_core` engine).
+namespace squish_app
+
+@derive(Copy)
+pub enum Msg {
+    SetPreset(Preset),
+    SetOutput(OutputChoice),
+    SetEffort(u8),
+    QualityDelta(i32),
+    SetMaxDim(u32),
+    ToggleStripMeta,
+    ToggleKeepIcc,
+    ToggleInPlace,
+    AddFiles,
+    RevealJob(u64),
+    ClearJobs,
+    ExportCsv,
+    DismissNotice,
+}
+
+pub struct AppState {
+    pub prefs: Preferences = Preferences {},
+    pub jobs: Vec<ImageJob> = [],
+    pub next_id: u64 = 1,
+    pub stats: LifetimeStats = LifetimeStats {},
+    pub notice: str = "",
+}
+
+pub fn AppState.new() -> AppState {
+    AppState {}
+}
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(20.0) })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(20.0, ui.FACE_SEMIBOLD) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(t.muted) })
+    let small_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM) })
+    let pill_on = v.style(ui.Style {
+        bg: .Some(t.accent)
+        color: .Some(ui.Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 })
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+    })
+    let pill_off = v.style(ui.Style {
+        bg: .Some(t.surface)
+        color: .Some(t.text)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+        font: ui.Font.sized(12.0, ui.FACE_REGULAR)
+    })
+    let card_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 12.0
+        corners: .Squircle
+        pad: ui.Insets.all(14.0)
+        clip_children: true
+    })
+    let row_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        border_w: 1.0
+        border: .Some(t.border)
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let ok_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color { r: 0.29, g: 0.87, b: 0.50, a: 1.0 }) })
+    let err_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MEDIUM), color: .Some(ui.Color { r: 0.97, g: 0.44, b: 0.44, a: 1.0 }) })
+    let add_btn = ui.kit.ButtonStyle { kind: .Primary, size: .Md, radius: 8.0 }
+    let ghost_btn = ui.kit.ButtonStyle { kind: .Secondary, size: .Md, radius: 8.0 }
+
+    v.col("root", ui.Box { h: .Fill, gap: 14.0, style: root }) { mut v =>
+        // Header bar
+        v.row("header", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.col("brand", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                v.text("title", "Squish", title_st)
+                v.text("subtitle", "Blood Engine · ${squish.VERSION}", sub_st)
+            }
+            v.space()
+            v.row("presets", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                v.text("p_ll", "Lossless", if s.prefs.preset == .Lossless { pill_on } else { pill_off })
+                v.on_click(.SetPreset(.Lossless))
+                v.text("p_bal", "Balanced", if s.prefs.preset == .Balanced { pill_on } else { pill_off })
+                v.on_click(.SetPreset(.Balanced))
+                v.text("p_sm", "Smallest", if s.prefs.preset == .Smallest { pill_on } else { pill_off })
+                v.on_click(.SetPreset(.Smallest))
+            }
+            ui.kit.button(mut v, "add", "Add Files…", add_btn, .Dark, .AddFiles)
+            ui.kit.button(mut v, "clear", "Clear", ghost_btn, .Dark, .ClearJobs)
+        }
+
+        // Settings card
+        v.col("settings", ui.Box { gap: 10.0, style: card_st }) { mut v =>
+            v.row("s_row1", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text("lbl_fmt", "Format", small_st)
+                v.text("f_keep", "Keep", if s.prefs.output == .Keep { pill_on } else { pill_off })
+                v.on_click(.SetOutput(.Keep))
+                v.text("f_webp", "WebP", if s.prefs.output == .WebP { pill_on } else { pill_off })
+                v.on_click(.SetOutput(.WebP))
+                v.text("f_avif", "AVIF", if s.prefs.output == .Avif { pill_on } else { pill_off })
+                v.on_click(.SetOutput(.Avif))
+                v.text("f_jpeg", "JPEG", if s.prefs.output == .Jpeg { pill_on } else { pill_off })
+                v.on_click(.SetOutput(.Jpeg))
+                v.space()
+                v.text("lbl_q", "Quality ${s.prefs.quality}", small_st)
+                v.text("q_dn", "-", pill_off)
+                v.on_click(.QualityDelta(-5))
+                v.text("q_up", "+", pill_off)
+                v.on_click(.QualityDelta(5))
+            }
+            v.row("s_row2", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+                v.text("lbl_eff", "Effort", small_st)
+                v.text("e_0", "Fast", if s.prefs.effort == 0 { pill_on } else { pill_off })
+                v.on_click(.SetEffort(0))
+                v.text("e_1", "Balanced", if s.prefs.effort == 1 { pill_on } else { pill_off })
+                v.on_click(.SetEffort(1))
+                v.text("e_2", "Max", if s.prefs.effort == 2 { pill_on } else { pill_off })
+                v.on_click(.SetEffort(2))
+                v.space()
+                v.text("lbl_rs", "Max Edge", small_st)
+                v.text("r_0", "Off", if s.prefs.max_dimension == 0 { pill_on } else { pill_off })
+                v.on_click(.SetMaxDim(0))
+                v.text("r_1920", "1920", if s.prefs.max_dimension == 1920 { pill_on } else { pill_off })
+                v.on_click(.SetMaxDim(1920))
+                v.text("r_1280", "1280", if s.prefs.max_dimension == 1280 { pill_on } else { pill_off })
+                v.on_click(.SetMaxDim(1280))
+                v.text("r_800", "800", if s.prefs.max_dimension == 800 { pill_on } else { pill_off })
+                v.on_click(.SetMaxDim(800))
+            }
+            v.row("s_row3", ui.Box { align: .Center, gap: 16.0 }) { mut v =>
+                ui.kit.switch_compact(mut v, "sw_meta", "Strip metadata", s.prefs.strip_metadata, .ToggleStripMeta, .Dark)
+                ui.kit.switch_compact(mut v, "sw_icc", "Keep ICC profile", s.prefs.keep_color_profile, .ToggleKeepIcc, .Dark)
+                ui.kit.switch_compact(mut v, "sw_in", "Replace in place", s.prefs.in_place, .ToggleInPlace, .Dark)
+            }
+        }
+
+        // Job list card
+        v.col("jobs_card", ui.Box { h: .Fill, gap: 8.0, style: card_st }) { mut v =>
+            if s.jobs.len() == 0 {
+                v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+                    v.text("empty_t", "No images queued yet", small_st)
+                    v.text("empty_h", "Click Add Files… to optimize PNG, JPEG, WebP, SVG, GIF, HEIC, AVIF, TIFF, or BMP.", sub_st)
+                }
+            } else {
+                v.scroll("jobs_scroll", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+                    for i in 0..s.jobs.len() {
+                        let job = s.jobs[i]
+                        let saved = job.original_size.to_i64() - job.optimized_size.to_i64()
+                        v.row_ix(i, ui.Box { align: .Center, gap: 10.0, style: row_st }) { mut v =>
+                            v.col("info", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                                v.text("name", job.name, small_st)
+                                v.text("meta", "${job.input_format.name()} → ${job.output_format.name()} · ${job.width}×${job.height} · ${job.elapsed_ms} ms", sub_st)
+                            }
+                            match job.status {
+                                .Optimized => v.text("st", "${fmt_bytes(job.original_size.to_i64())} → ${fmt_bytes(job.optimized_size.to_i64())} (${fmt_percent(saved, job.original_size)})", ok_st),
+                                .AlreadyOptimal => v.text("st", "Already optimal", sub_st),
+                                .Failed => v.text("st", job.message, err_st),
+                                .Pending => v.text("st", "Queued…", sub_st),
+                            }
+                            v.text("rev", "Reveal", pill_off)
+                            v.on_click(.RevealJob(job.id))
+                        }
+                    }
+                }
+            }
+        }
+
+        // Notice banner (optional)
+        if s.notice.len() > 0 {
+            v.row("notice", ui.Box { align: .Center, gap: 8.0, style: row_st }) { mut v =>
+                v.text("n_txt", s.notice, sub_st)
+                v.space()
+                v.text("n_ok", "Dismiss", pill_off)
+                v.on_click(.DismissNotice)
+            }
+        }
+
+        // Footer bar
+        v.row("footer", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+            v.text("sum", batch_summary(s.jobs.view_of()), sub_st)
+            v.space()
+            v.text("life", "All time: ${s.stats.files} files · saved ${fmt_bytes(s.stats.saved_bytes())}", sub_st)
+            ui.kit.button(mut v, "csv", "Export CSV…", ghost_btn, .Dark, .ExportCsv)
+        }
+    }
+}
+
+priv fn stats_file_path() -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(home, ".squish-blood/stats.tsv")
+}
+
+pub fn apply_msg_with_services(mut s: AppState, move msg: Msg) needs { std.sys.Fs, std.sys.Env, std.tasks.Tasks, squish.SquishSys, ui.desktop.Host } {
+    match msg {
+        .SetPreset(p) => s.prefs.apply_preset(p),
+        .SetOutput(o) => { s.prefs.output = o },
+        .SetEffort(e) => { s.prefs.effort = e },
+        .QualityDelta(d) => {
+            let nq = s.prefs.quality.to_i32() + d
+            s.prefs.quality = if nq < 10 { 10 } else if nq > 100 { 100 } else { nq.to_u8() }
+            if s.prefs.lossless { s.prefs.lossless = false }
+        },
+        .SetMaxDim(px) => { s.prefs.max_dimension = px },
+        .ToggleStripMeta => { s.prefs.strip_metadata = !s.prefs.strip_metadata },
+        .ToggleKeepIcc => { s.prefs.keep_color_profile = !s.prefs.keep_color_profile },
+        .ToggleInPlace => { s.prefs.in_place = !s.prefs.in_place },
+        .ClearJobs => {
+            s.jobs.clear()
+            s.notice = ""
+        },
+        .DismissNotice => { s.notice = "" },
+        .AddFiles => {
+            let opts = ui.desktop.OpenFileOptions {
+                title: .Some("Choose images to optimize"),
+                prompt: .Some("Optimize"),
+                can_choose_files: true,
+                can_choose_directories: false,
+                allows_multiple: true,
+                allowed_extensions: ["png", "jpg", "jpeg", "webp", "svg", "gif", "tif", "tiff", "bmp", "heic", "heif", "avif"],
+            }
+            let picked = ui.desktop.open_files(opts) catch {
+                _ => { s.notice = "Could not open file picker"; return }
+            }
+            let .Some(paths) = picked else { return }
+            let sq_opts = s.prefs.to_squish_options()
+            for p in paths.view_of() {
+                let out_p = output_path_for(p, s.prefs)
+                let r = squish.optimize_file(p, out_p, sq_opts)
+                let st: JobStatus = if r.status == squish.SQUISH_OK {
+                    s.stats.record(r.original_size, r.optimized_size)
+                    .Optimized
+                } else if r.status == squish.SQUISH_ALREADY_OPTIMAL {
+                    .AlreadyOptimal
+                } else {
+                    .Failed
+                }
+                let id = s.next_id
+                s.next_id += 1
+                s.jobs.push(ImageJob {
+                    id,
+                    path: p.clone(),
+                    name: base_name(p),
+                    output_path: if r.status == squish.SQUISH_OK { out_p } else { p.clone() },
+                    status: st,
+                    input_format: r.input_format,
+                    output_format: r.output_format,
+                    width: r.width,
+                    height: r.height,
+                    original_size: r.original_size,
+                    optimized_size: r.optimized_size,
+                    elapsed_ms: r.elapsed_ms,
+                    message: r.message ?? "",
+                })
+            }
+            save_stats(stats_file_path(), s.stats)
+        },
+        .RevealJob(id) => {
+            for j in s.jobs.view_of() {
+                if j.id == id {
+                    let _ = try { ui.desktop.reveal_file(j.output_path)? }
+                    break
+                }
+            }
+        },
+        .ExportCsv => {
+            if s.jobs.len() == 0 {
+                s.notice = "Nothing to export yet"
+                return
+            }
+            let opts = ui.desktop.SaveFileOptions {
+                title: .Some("Export Squish Report"),
+                default_name: .Some("squish-report.csv"),
+                allowed_extensions: ["csv"],
+            }
+            let picked = ui.desktop.save_file(opts) catch {
+                _ => { s.notice = "Could not open save dialog"; return }
+            }
+            let .Some(dest) = picked else { return }
+            let csv = export_csv(s.jobs.view_of())
+            try { std.sys.write_text(dest, csv)? } catch {
+                _ => { s.notice = "Failed to write CSV"; return }
+            }
+            s.notice = "Exported CSV to ${base_name(dest)}"
+        },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost,
+        ui.desktop.Host.Live,
+        ui.desktop.DesktopSys,
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        squish.SquishSys,
+    } {
+        let s = AppState.new()
+        s.stats = load_stats(stats_file_path())
+        ui.app.run("Squish (Blood)", 820.0, 560.0, move s, draw, { mut state, move msg, mut _cmds =>
+            apply_msg_with_services(mut state, move msg)
+        })
+    }
+}

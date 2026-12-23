@@ -1,0 +1,256 @@
+/// Squish macOS app models: presets, preferences, jobs, batch report, and lifetime stats.
+namespace squish_app
+
+@derive(Copy, Eq, Show)
+pub enum Preset {
+    Lossless,
+    Balanced,
+    Smallest,
+}
+
+@derive(Copy, Eq, Show)
+pub enum OutputChoice {
+    Keep,
+    WebP,
+    Avif,
+    Jpeg,
+}
+
+pub fn OutputChoice.label(c: OutputChoice) -> str {
+    match c {
+        .Keep => "Keep",
+        .WebP => "WebP",
+        .Avif => "AVIF",
+        .Jpeg => "JPEG",
+    }
+}
+
+pub fn OutputChoice.to_format_u8(c: OutputChoice) -> u8 {
+    match c {
+        .Keep => 0,
+        .WebP => squish.Format.WebP.to_u8(),
+        .Avif => squish.Format.Avif.to_u8(),
+        .Jpeg => squish.Format.Jpeg.to_u8(),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum JobStatus {
+    Pending,
+    Optimized,
+    AlreadyOptimal,
+    Failed,
+}
+
+pub struct ImageJob {
+    pub id: u64,
+    pub path: str,
+    pub name: str,
+    pub output_path: str,
+    pub status: JobStatus,
+    pub input_format: squish.Format,
+    pub output_format: squish.Format,
+    pub width: u32,
+    pub height: u32,
+    pub original_size: u64,
+    pub optimized_size: u64,
+    pub elapsed_ms: u64,
+    pub message: str,
+}
+
+@derive(Copy)
+pub struct Preferences {
+    pub preset: Preset = .Balanced,
+    pub quality: u8 = 80,
+    pub lossless: bool = false,
+    /// 0 fast, 1 balanced, 2 max.
+    pub effort: u8 = 1,
+    pub output: OutputChoice = .Keep,
+    /// 0 keeps original size.
+    pub max_dimension: u32 = 0,
+    pub strip_metadata: bool = true,
+    pub keep_color_profile: bool = true,
+    pub in_place: bool = false,
+}
+
+pub fn Preferences.apply_preset(mut p: Preferences, preset: Preset) {
+    p.preset = preset
+    match preset {
+        .Lossless => {
+            p.lossless = true
+            p.quality = 100
+            p.effort = 1
+        },
+        .Balanced => {
+            p.lossless = false
+            p.quality = 80
+            p.effort = 1
+        },
+        .Smallest => {
+            p.lossless = false
+            p.quality = 65
+            p.effort = 2
+        },
+    }
+}
+
+pub fn Preferences.to_squish_options(p: Preferences) -> squish.SquishOptions {
+    squish.SquishOptions {
+        quality: p.quality,
+        lossless: p.lossless,
+        strip_metadata: p.strip_metadata,
+        keep_color_profile: p.keep_color_profile,
+        effort: p.effort,
+        output_format: p.output.to_format_u8(),
+        max_dimension: p.max_dimension,
+    }
+}
+
+@derive(Copy)
+pub struct LifetimeStats {
+    pub files: u64 = 0,
+    pub original_bytes: u64 = 0,
+    pub optimized_bytes: u64 = 0,
+}
+
+pub fn LifetimeStats.record(mut s: LifetimeStats, original: u64, optimized: u64) {
+    s.files += 1
+    s.original_bytes += original
+    s.optimized_bytes += optimized
+}
+
+pub fn LifetimeStats.saved_bytes(s: LifetimeStats) -> i64 {
+    s.original_bytes.to_i64() - s.optimized_bytes.to_i64()
+}
+
+pub fn base_name(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' {
+            return path[i + 1..b.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+pub fn stem_of(path: str) -> str {
+    let name = base_name(path)
+    let b: [u8] = name
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '.' {
+            return name[0..i].clone()
+        }
+    }
+    name
+}
+
+pub fn ext_of(path: str) -> str {
+    let name = base_name(path)
+    let b: [u8] = name
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '.' && i + 1 < b.len() {
+            return name[i + 1..b.len()].clone()
+        }
+    }
+    ""
+}
+
+pub fn output_path_for(input_path: str, prefs: Preferences) -> str {
+    let target = squish.Format.from_u8(prefs.output.to_format_u8())
+    let src_ext = ext_of(input_path)
+    let converting = target != .Unknown && src_ext != target.extension()
+    if prefs.in_place && !converting {
+        return input_path.clone()
+    }
+    let parent = std.path.parent(input_path) catch { _ => "." }
+    let stem = stem_of(input_path)
+    let ext = if converting { target.extension() } else { src_ext }
+    let out_name = if converting { "${stem}.${ext}" } else if ext.len() > 0 { "${stem}-squished.${ext}" } else { "${stem}-squished" }
+    std.path.join(parent, out_name)
+}
+
+pub fn fmt_bytes(n: i64) -> str {
+    let sign = if n < 0 { "-" } else { "" }
+    let a = if n < 0 { -n } else { n }
+    if a >= 1_000_000_000 { "${sign}${a / 1_000_000_000}.${(a % 1_000_000_000) / 100_000_000} GB" }
+    else if a >= 1_000_000 { "${sign}${a / 1_000_000}.${(a % 1_000_000) / 100_000} MB" }
+    else if a >= 1_000 { "${sign}${a / 1_000} KB" }
+    else { "${sign}${a} B" }
+}
+
+pub fn fmt_percent(saved: i64, original: u64) -> str {
+    if original == 0 { return "0%" }
+    let p10 = (saved * 1000) / original.to_i64()
+    let ap = if p10 < 0 { -p10 } else { p10 }
+    if p10 >= 0 { "-${ap / 10}.${ap % 10}%" } else { "+${ap / 10}.${ap % 10}%" }
+}
+
+pub fn csv_escape(s: str) -> str {
+    let needs_q = s.contains(",") || s.contains("\"") || s.contains("\n")
+    if !needs_q { return s.clone() }
+    "\"${s.replace("\"", "\"\"")}\""
+}
+
+pub fn export_csv(jobs: [ImageJob]) -> str {
+    let out = std.bytes.Bytes.with_capacity(256 + jobs.len() * 128)
+    out.push_str("file,status,input_format,output_format,width,height,original_bytes,optimized_bytes,saved_bytes,elapsed_ms\n")
+    for j in jobs {
+        let st = match j.status {
+            .Pending => "pending",
+            .Optimized => "optimized",
+            .AlreadyOptimal => "already_optimal",
+            .Failed => "failed",
+        }
+        let saved = j.original_size.to_i64() - j.optimized_size.to_i64()
+        out.push_str("${csv_escape(j.path)},${st},${j.input_format.name()},${j.output_format.name()},${j.width},${j.height},${j.original_size},${j.optimized_size},${saved},${j.elapsed_ms}\n")
+    }
+    out.to_str() ?? ""
+}
+
+pub fn batch_summary(jobs: [ImageJob]) -> str {
+    let count: u64 = 0
+    let orig: u64 = 0
+    let opt: u64 = 0
+    let failed: u64 = 0
+    for j in jobs {
+        match j.status {
+            .Optimized | .AlreadyOptimal => {
+                count += 1
+                orig += j.original_size
+                opt += j.optimized_size
+            },
+            .Failed => failed += 1,
+            .Pending => {},
+        }
+    }
+    let saved = orig.to_i64() - opt.to_i64()
+    if count == 0 && failed == 0 {
+        return "Drop or add images to optimize"
+    }
+    "${count} files · ${fmt_bytes(orig.to_i64())} → ${fmt_bytes(opt.to_i64())} (${fmt_percent(saved, orig)}) · ${failed} failed"
+}
+
+pub fn load_stats(path: str) -> LifetimeStats needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch { _ => return LifetimeStats {} }
+    let parts = text.trim().split("\t")
+    if parts.len() < 3 { return LifetimeStats {} }
+    LifetimeStats {
+        files: std.num.parse_u64(parts[0]) catch { _ => 0 },
+        original_bytes: std.num.parse_u64(parts[1]) catch { _ => 0 },
+        optimized_bytes: std.num.parse_u64(parts[2]) catch { _ => 0 },
+    }
+}
+
+pub fn save_stats(path: str, s: LifetimeStats) needs { std.sys.Fs } {
+    let parent = std.path.parent(path) catch { _ => return }
+    let _ = try {
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.write_text(path, "${s.files}\t${s.original_bytes}\t${s.optimized_bytes}\n")?
+    }
+}

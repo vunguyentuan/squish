@@ -1,0 +1,76 @@
+/// Entry points: standalone CLI (`squish.main`) and exported C ABI (`squish_*`).
+namespace squish
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, SquishSys } {
+        let args = std.os.args()
+        cli_run(args.view_of())
+    }
+}
+
+/// Static C ABI exports matching `core/include/squish_core.h`.
+@export("squish_detect_format")
+pub fn c_detect_format(path: Option<std.ffi.CStr>) -> u8 {
+    let .Some(cpath) = path else { return 0 }
+    let p = cpath.to_str() catch { _ => return 0 }
+    provide { std.sys.SystemFs } {
+        let data = std.sys.Fs.read(p) catch { _ => return 0 }
+        let lim = std.num.min<u64>(data.len(), 4096)
+        detect_format(data.view_of()[0..lim]).to_u8()
+    }
+}
+
+@export("squish_optimize_file")
+pub fn c_optimize_file(
+    input_path: Option<std.ffi.CStr>,
+    output_path: Option<std.ffi.CStr>,
+    options: SquishOptions,
+) -> SquishResult {
+    let .Some(cin) = input_path else {
+        return SquishResult {
+            status: SQUISH_ERR_INTERNAL,
+            input_format: 0, output_format: 0, width: 0, height: 0,
+            original_size: 0, optimized_size: 0, elapsed_ms: 0,
+            message: 0,
+        }
+    }
+    let .Some(cout) = output_path else {
+        return SquishResult {
+            status: SQUISH_ERR_INTERNAL,
+            input_format: 0, output_format: 0, width: 0, height: 0,
+            original_size: 0, optimized_size: 0, elapsed_ms: 0,
+            message: 0,
+        }
+    }
+    let inp = cin.to_str() catch { _ => "" }
+    let outp = cout.to_str() catch { _ => "" }
+    let r = provide { std.sys.SystemFs, std.tasks.PoolTasks, SquishSys } {
+        optimize_file(inp, outp, options)
+    }
+    SquishResult {
+        status: r.status,
+        input_format: r.input_format.to_u8(),
+        output_format: r.output_format.to_u8(),
+        width: r.width,
+        height: r.height,
+        original_size: r.original_size,
+        optimized_size: r.optimized_size,
+        elapsed_ms: r.elapsed_ms,
+        message: 0,
+    }
+}
+
+@export("squish_result_free")
+pub fn c_result_free(mut result: SquishResult) {
+    result.message = 0
+}
+
+@export("squish_engine_info")
+pub fn c_engine_info() -> std.ffi.CStr {
+    c"blood-image · blood-png-quant · mozjpeg 4 · libwebp · ImageIO AVIF/HEIC · blood-svg · blood-sharpyuv"
+}
+
+@export("squish_version")
+pub fn c_version() -> std.ffi.CStr {
+    c"1.5.0-blood"
+}

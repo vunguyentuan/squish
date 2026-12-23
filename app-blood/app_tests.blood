@@ -1,0 +1,68 @@
+/// Model & headless UI tests for the Blood macOS app.
+namespace squish_app.tests
+
+test "presets update preferences accurately" {
+    let p = squish_app.Preferences {}
+    p.apply_preset(.Lossless)
+    assert p.lossless && p.quality == 100 && p.effort == 1
+    p.apply_preset(.Smallest)
+    assert !p.lossless && p.quality == 65 && p.effort == 2
+    p.apply_preset(.Balanced)
+    assert !p.lossless && p.quality == 80 && p.effort == 1
+}
+
+test "output_path_for handles copy, convert, and in-place" {
+    let p = squish_app.Preferences {}
+    assert squish_app.output_path_for("/tmp/a/photo.png", p) == "/tmp/a/photo-squished.png"
+    p.in_place = true
+    assert squish_app.output_path_for("/tmp/a/photo.png", p) == "/tmp/a/photo.png"
+    p.output = .WebP
+    assert squish_app.output_path_for("/tmp/a/photo.png", p) == "/tmp/a/photo.webp"
+}
+
+test "batch_summary and export_csv format accurately" {
+    let jobs: Vec<squish_app.ImageJob> = [
+        squish_app.ImageJob {
+            id: 1,
+            path: "/tmp/a,b.png",
+            name: "a,b.png",
+            output_path: "/tmp/a,b.webp",
+            status: .Optimized,
+            input_format: .Png,
+            output_format: .WebP,
+            width: 800,
+            height: 600,
+            original_size: 100_000,
+            optimized_size: 25_000,
+            elapsed_ms: 42,
+            message: "",
+        }
+    ]
+    let sum = squish_app.batch_summary(jobs.view_of())
+    assert sum.contains("1 files") && sum.contains("-75.0%")
+    let csv = squish_app.export_csv(jobs.view_of())
+    assert csv.contains("\"/tmp/a,b.png\"") && csv.contains("75000,42")
+}
+
+test "headless UI renders and handles preset clicks" {
+    provide {
+        std.sys.MemFs,
+        std.sys.Env.Test,
+        std.tasks.PoolTasks,
+        squish.SquishSys,
+        ui.desktop.Host.Memory,
+    } {
+        let s = squish_app.AppState.new()
+        let w = ui.Scene.open<squish_app.Msg>(64, 820.0, 560.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, squish_app.draw)
+        let sm_btn = ui.key("root").child("header").child("presets").child("p_sm")
+        w.input_with(mut s, .Activate { id: sm_btn }, squish_app.draw, { mut st, move msg, move cmds =>
+            squish_app.apply_msg_with_services(mut st, move msg)
+            move cmds
+        })
+        assert s.prefs.preset == .Smallest
+        assert s.prefs.quality == 65
+        assert s.prefs.effort == 2
+    }
+}

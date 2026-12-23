@@ -1,0 +1,367 @@
+/// Pure-Blood SVG optimizer/minifier.
+/// Strips XML declarations, comments, metadata/title/desc elements, editor attributes,
+/// collapses inter-tag whitespace, shortens #rrggbb hex colors, trims redundant units/zeros,
+/// and removes default opacity="1" / version attributes.
+namespace squish
+
+priv fn is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn starts_at(s: [u8], pos: u64, pat: [u8]) -> bool {
+    if pos + pat.len() > s.len() { return false }
+    for i in 0..pat.len() {
+        if s[pos + i] != pat[i] { return false }
+    }
+    true
+}
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+priv fn find_sub(s: [u8], from: u64, pat: [u8]) -> Option<u64> {
+    if pat.len() == 0 || from + pat.len() > s.len() { return .None }
+    let end = s.len() - pat.len() + 1
+    for i in from..end {
+        if starts_at(s, i, pat) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn is_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn lower_ascii(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_drop_element(name: [u8]) -> bool {
+    eq_bytes(name, b"metadata") || eq_bytes(name, b"title") || eq_bytes(name, b"desc")
+}
+
+priv fn is_drop_attr(name: [u8]) -> bool {
+    eq_bytes(name, b"version")
+        || eq_bytes(name, b"data-name")
+        || eq_bytes(name, b"enable-background")
+        || starts_at(name, 0, b"inkscape:")
+        || starts_at(name, 0, b"sodipodi:")
+        || starts_at(name, 0, b"xmlns:inkscape")
+        || starts_at(name, 0, b"xmlns:sodipodi")
+        || starts_at(name, 0, b"xmlns:rdf")
+        || starts_at(name, 0, b"xmlns:cc")
+        || starts_at(name, 0, b"xmlns:dc")
+        || starts_at(name, 0, b"xmlns:xlink")
+}
+
+priv fn is_default_attr(tag: [u8], name: [u8], val: [u8]) -> bool {
+    if eq_bytes(name, b"opacity") || eq_bytes(name, b"fill-opacity") || eq_bytes(name, b"stroke-opacity") {
+        return eq_bytes(val, b"1") || eq_bytes(val, b"1.0") || eq_bytes(val, b"1.00")
+    }
+    if eq_bytes(name, b"stroke-width") {
+        return eq_bytes(val, b"1") || eq_bytes(val, b"1.0") || eq_bytes(val, b"1px") || eq_bytes(val, b"1.0px")
+    }
+    if eq_bytes(name, b"fill-rule") || eq_bytes(name, b"clip-rule") {
+        return eq_bytes(val, b"nonzero")
+    }
+    if eq_bytes(tag, b"rect") && (eq_bytes(name, b"x") || eq_bytes(name, b"y")) {
+        return eq_bytes(val, b"0") || eq_bytes(val, b"0px") || eq_bytes(val, b"0.0")
+    }
+    false
+}
+
+/// Shortens numeric literal strings: "12.00" -> "12", "0.5000" -> ".5", "1.0px" -> "1", "0px" -> "0".
+priv fn push_minified_value(mut out: std.bytes.Bytes, name: [u8], val: [u8]) {
+    let is_color = eq_bytes(name, b"fill") || eq_bytes(name, b"stroke") || eq_bytes(name, b"stop-color")
+    if is_color && val.len() == 7 && val[0] == '#' {
+        let ok = is_hex(val[1]) && is_hex(val[2]) && is_hex(val[3])
+            && is_hex(val[4]) && is_hex(val[5]) && is_hex(val[6])
+        if ok
+            && lower_ascii(val[1]) == lower_ascii(val[2])
+            && lower_ascii(val[3]) == lower_ascii(val[4])
+            && lower_ascii(val[5]) == lower_ascii(val[6])
+        {
+            out.push_byte('#')
+            out.push_byte(lower_ascii(val[1]))
+            out.push_byte(lower_ascii(val[3]))
+            out.push_byte(lower_ascii(val[5]))
+            return
+        }
+        out.push_byte('#')
+        for i in 1..7 { out.push_byte(lower_ascii(val[i])) }
+        return
+    }
+    if eq_bytes(name, b"style") {
+        // Trim whitespace around ':' and ';', shorten #rrggbb in style declarations.
+        let i: u64 = 0
+        while i < val.len() {
+            let b = val[i]
+            if b == '#' && i + 7 <= val.len()
+                && is_hex(val[i + 1]) && is_hex(val[i + 2]) && is_hex(val[i + 3])
+                && is_hex(val[i + 4]) && is_hex(val[i + 5]) && is_hex(val[i + 6])
+                && lower_ascii(val[i + 1]) == lower_ascii(val[i + 2])
+                && lower_ascii(val[i + 3]) == lower_ascii(val[i + 4])
+                && lower_ascii(val[i + 5]) == lower_ascii(val[i + 6])
+            {
+                out.push_byte('#')
+                out.push_byte(lower_ascii(val[i + 1]))
+                out.push_byte(lower_ascii(val[i + 3]))
+                out.push_byte(lower_ascii(val[i + 5]))
+                i += 7
+            } else if is_ws(b) {
+                i += 1
+            } else if b == ';' && i + 1 == val.len() {
+                i += 1
+            } else {
+                out.push_byte(b)
+                i += 1
+            }
+        }
+        return
+    }
+    // Check if value is a simple number with optional trailing "px".
+    let end = val.len()
+    let has_px = end > 2 && val[end - 2] == 'p' && val[end - 1] == 'x'
+    let num_end = if has_px { end - 2 } else { end }
+    if num_end > 0 {
+        let valid = true
+        let dot: Option<u64> = .None
+        let start_d: u64 = if val[0] == '-' { 1 } else { 0 }
+        if start_d >= num_end {
+            valid = false
+        } else {
+            for i in start_d..num_end {
+                let c = val[i]
+                if c == '.' {
+                    if dot is .Some(_) { valid = false; break }
+                    dot = .Some(i)
+                } else if c < '0' || c > '9' {
+                    valid = false
+                    break
+                }
+            }
+        }
+        if valid {
+            let trimmed_end = num_end
+            if dot is .Some(dp) {
+                while trimmed_end > dp + 1 && val[trimmed_end - 1] == '0' {
+                    trimmed_end -= 1
+                }
+                if trimmed_end == dp + 1 {
+                    trimmed_end = dp
+                }
+            }
+            // Drop leading zero before decimal point: "0.5" -> ".5", "-0.5" -> "-.5"
+            let start_out = start_d
+            if start_d == 1 { out.push_byte('-') }
+            if trimmed_end > start_out + 1 && val[start_out] == '0' && val[start_out + 1] == '.' {
+                start_out += 1
+            }
+            if trimmed_end == start_out {
+                out.push_byte('0')
+            } else {
+                out.push_bytes(val[start_out..trimmed_end])
+            }
+            return
+        }
+    }
+    out.push_bytes(val)
+}
+
+pub fn optimize_svg(data: [u8]) -> Vec<u8> fails { EngineError } {
+    std.bytes.validate_utf8(data) catch {
+        _ => fail EngineError.Decode { msg: "SVG is not valid UTF-8" }
+    }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let i: u64 = 0
+    // Strip UTF-8 BOM.
+    if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        i = 3
+    }
+    while i < data.len() {
+        if is_ws(data[i]) {
+            while i < data.len() && is_ws(data[i]) { i += 1 }
+            // Preserve a single space only when not immediately before '<' and out doesn't end with '>'.
+            if i < data.len() && data[i] != '<' && out.len() > 0 {
+                let prev = out.view_of()[out.len() - 1]
+                if prev != '>' && prev != ' ' {
+                    out.push_byte(' ')
+                }
+            }
+            continue
+        }
+        if starts_at(data, i, b"<?") {
+            match find_sub(data, i + 2, b"?>") {
+                .Some(end) => { i = end + 2; continue },
+                .None => break,
+            }
+        }
+        if starts_at(data, i, b"<!--") {
+            match find_sub(data, i + 4, b"-->") {
+                .Some(end) => { i = end + 3; continue },
+                .None => break,
+            }
+        }
+        if data[i] == '<' {
+            // Closing tag
+            if i + 1 < data.len() && data[i + 1] == '/' {
+                let name_start = i + 2
+                let j = name_start
+                while j < data.len() && !is_ws(data[j]) && data[j] != '>' { j += 1 }
+                while j < data.len() && data[j] != '>' { j += 1 }
+                if j >= data.len() { break }
+                out.push_bytes(data[i..i + 2])
+                out.push_bytes(data[name_start..j])
+                out.push_byte('>')
+                i = j + 1
+                continue
+            }
+            // DOCTYPE or CDATA: keep verbatim
+            if i + 1 < data.len() && data[i + 1] == '!' {
+                let end = i + 2
+                if starts_at(data, i, b"<![CDATA[") {
+                    match find_sub(data, i + 9, b"]]>") {
+                        .Some(ce) => {
+                            out.push_bytes(data[i..ce + 3])
+                            i = ce + 3
+                            continue
+                        },
+                        .None => break,
+                    }
+                }
+                while end < data.len() && data[end] != '>' { end += 1 }
+                if end < data.len() {
+                    out.push_bytes(data[i..end + 1])
+                    i = end + 1
+                } else {
+                    break
+                }
+                continue
+            }
+            // Opening / self-closing tag
+            let name_start = i + 1
+            let j = name_start
+            while j < data.len() && !is_ws(data[j]) && data[j] != '>' && data[j] != '/' {
+                j += 1
+            }
+            let tag_name = data[name_start..j]
+            if is_drop_element(tag_name) {
+                // Skip until matching </name> or self-closing '/>'.
+                let depth: u64 = 1
+                let k = j
+                let self_close = false
+                while k < data.len() && data[k] != '>' {
+                    if data[k] == '/' && k + 1 < data.len() && data[k + 1] == '>' {
+                        self_close = true
+                        k += 2
+                        break
+                    }
+                    k += 1
+                }
+                if self_close {
+                    i = k
+                    continue
+                }
+                if k < data.len() { k += 1 }
+                while k < data.len() && depth > 0 {
+                    if data[k] == '<' {
+                        if k + 1 < data.len() && data[k + 1] == '/' {
+                            let cn_s = k + 2
+                            let cn_e = cn_s
+                            while cn_e < data.len() && !is_ws(data[cn_e]) && data[cn_e] != '>' { cn_e += 1 }
+                            if eq_bytes(data[cn_s..cn_e], tag_name) {
+                                depth -= 1
+                            }
+                            while cn_e < data.len() && data[cn_e] != '>' { cn_e += 1 }
+                            k = cn_e + 1
+                            continue
+                        } else if k + 1 < data.len() && data[k + 1] != '!' && data[k + 1] != '?' {
+                            let on_s = k + 1
+                            let on_e = on_s
+                            while on_e < data.len() && !is_ws(data[on_e]) && data[on_e] != '>' && data[on_e] != '/' { on_e += 1 }
+                            if eq_bytes(data[on_s..on_e], tag_name) {
+                                depth += 1
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                i = k
+                continue
+            }
+            out.push_byte('<')
+            out.push_bytes(tag_name)
+            // Parse attributes
+            let p = j
+            let self_closing = false
+            while p < data.len() {
+                while p < data.len() && is_ws(data[p]) { p += 1 }
+                if p >= data.len() { break }
+                if data[p] == '>' {
+                    p += 1
+                    break
+                }
+                if data[p] == '/' && p + 1 < data.len() && data[p + 1] == '>' {
+                    self_closing = true
+                    p += 2
+                    break
+                }
+                let an_s = p
+                while p < data.len() && !is_ws(data[p]) && data[p] != '=' && data[p] != '>' && data[p] != '/' {
+                    p += 1
+                }
+                let attr_name = data[an_s..p]
+                while p < data.len() && is_ws(data[p]) { p += 1 }
+                if p < data.len() && data[p] == '=' {
+                    p += 1
+                    while p < data.len() && is_ws(data[p]) { p += 1 }
+                    if p < data.len() && (data[p] == '"' || data[p] == '\'') {
+                        let q = data[p]
+                        p += 1
+                        let v_s = p
+                        while p < data.len() && data[p] != q { p += 1 }
+                        let attr_val = data[v_s..p]
+                        if p < data.len() { p += 1 }
+                        if !is_drop_attr(attr_name) && !is_default_attr(tag_name, attr_name, attr_val) {
+                            out.push_byte(' ')
+                            out.push_bytes(attr_name)
+                            out.push_byte('=')
+                            out.push_byte('"')
+                            push_minified_value(mut out, attr_name, attr_val)
+                            out.push_byte('"')
+                        }
+                    } else {
+                        let v_s = p
+                        while p < data.len() && !is_ws(data[p]) && data[p] != '>' { p += 1 }
+                        let attr_val = data[v_s..p]
+                        if !is_drop_attr(attr_name) {
+                            out.push_byte(' ')
+                            out.push_bytes(attr_name)
+                            out.push_byte('=')
+                            out.push_bytes(attr_val)
+                        }
+                    }
+                } else if attr_name.len() > 0 && !is_drop_attr(attr_name) {
+                    out.push_byte(' ')
+                    out.push_bytes(attr_name)
+                }
+            }
+            if self_closing {
+                out.push_bytes(b"/>")
+            } else {
+                out.push_byte('>')
+            }
+            i = p
+            continue
+        }
+        // Text node character
+        out.push_byte(data[i])
+        i += 1
+    }
+    std.bytes.Bytes.into_vec(move out)
+}

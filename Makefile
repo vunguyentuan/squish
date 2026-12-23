@@ -24,4 +24,19 @@ publish:        ## Upload the GitHub release, then deploy the site and appcast
 	./scripts/publish.sh
 
 clean:
-	rm -rf build App/.build core/target
+	rm -rf build App/.build core/target core-blood/build app-blood/build
+
+blood-core:     ## Build the Blood engine CLI (core-blood/build/squish)
+	./core-blood/c_shim/build_mozjpeg.sh
+	blood build squish.main -o core-blood/build/squish
+
+blood-dylib:    ## Build the Blood C ABI shared library (core-blood/build/libsquish_core.dylib)
+	./core-blood/c_shim/build_mozjpeg.sh
+	blood build core-blood --emit cdylib --emit-header core-blood/build/squish_core_blood.h -o core-blood/build/libsquish_core.dylib
+
+blood-app:      ## Build the native Blood Metal GUI macOS app (app-blood/build/SquishBlood)
+	blood build squish_app.main -o app-blood/build/SquishBlood
+
+blood-test:     ## Run all Blood engine and app tests
+	blood check core-blood app-blood
+	blood test core-blood app-blood

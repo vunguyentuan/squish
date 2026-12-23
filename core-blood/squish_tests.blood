@@ -1,0 +1,170 @@
+/// Unit & integration tests for the Squish Blood engine.
+namespace squish.tests
+
+test "format detection recognizes all image containers" {
+    assert squish.detect_format(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR") == .Png
+    assert squish.detect_format(b"\xff\xd8\xff\xe0\x00\x10JFIF") == .Jpeg
+    assert squish.detect_format(b"RIFF\x20\x00\x00\x00WEBPVP8 ") == .WebP
+    assert squish.detect_format(b"GIF89a\x01\x00\x01\x00\x00\x00\x00;") == .Gif
+    assert squish.detect_format(b"GIF87a\x01\x00\x01\x00\x00\x00\x00;") == .Gif
+    assert squish.detect_format(b"II*\x00\x08\x00\x00\x00") == .Tiff
+    assert squish.detect_format(b"MM\x00*\x00\x00\x00\x08") == .Tiff
+    let bmp: Vec<u8> = Vec.filled(30, 0)
+    bmp[0] = 'B'; bmp[1] = 'M'
+    assert squish.detect_format(bmp.view_of()) == .Bmp
+    assert squish.detect_format(b"\x00\x00\x00\x1cftypavif\x00\x00\x00\x00") == .Avif
+    assert squish.detect_format(b"\x00\x00\x00\x1cftypheic\x00\x00\x00\x00") == .Heic
+    assert squish.detect_format(b"  <?xml version=\"1.0\"?><svg xmlns=\"http://www.w3.org/2000/svg\"></svg>") == .Svg
+    assert squish.detect_format(b"not an image at all") == .Unknown
+}
+
+test "exif orientation round-trips 1..=8" {
+    for o in 1..=8u16 {
+        let app1 = squish.minimal_orientation_app1(o)
+        assert app1.len() == 32
+        assert squish.exif_orientation(app1.view_of()) == .Some(o)
+    }
+    assert squish.exif_orientation(b"bad") == .None
+}
+
+test "exif orientation rotates pixels correctly" {
+    // 2x1 RGB: red (255,0,0), green (0,255,0) -> rotate 90 CW (orientation 6) -> 1x2: red on top, green on bottom.
+    let src: [u8; 6] = [255, 0, 0, 0, 255, 0]
+    let (nw, nh, out) = squish.apply_exif_orientation(src, 2, 1, 3, 6)
+    assert nw == 1 && nh == 2
+    assert out[0] == 255 && out[1] == 0 && out[2] == 0
+    assert out[3] == 0 && out[4] == 255 && out[5] == 0
+}
+
+test "resize_fit preserves aspect ratio and skips small images" {
+    assert squish.resize_fit(4032, 3024, 2560) == .Some((2560, 1920))
+    assert squish.resize_fit(3024, 4032, 2560) == .Some((1920, 2560))
+    assert squish.resize_fit(10_000, 3, 100) == .Some((100, 1))
+    assert squish.resize_fit(1920, 1080, 2560) == .None
+    assert squish.resize_fit(2560, 1000, 2560) == .None
+    assert squish.resize_fit(8000, 8000, 0) == .None
+}
+
+test "svg optimizer strips comments, metadata, editor attrs, and shortens values" {
+    let raw = b"<?xml version=\"1.0\"?><!-- comment --><svg xmlns=\"http://www.w3.org/2000/svg\" version=\"1.1\" data-name=\"L1\"><title>T</title><desc>D</desc><metadata><x/></metadata><rect x=\"0px\" y=\"0px\" width=\"100.00px\" height=\"50.0px\" fill=\"#ffaa00\" fill-opacity=\"0.5000\" opacity=\"1.0\" stroke-width=\"1.0px\"/></svg>"
+    let opt = squish.optimize_svg(raw)?
+    let text = std.text.from_utf8(opt)?
+    assert !text.contains("comment")
+    assert !text.contains("<title>")
+    assert !text.contains("<metadata>")
+    assert !text.contains("data-name")
+    assert !text.contains("version=")
+    assert !text.contains("px")
+    assert text.contains("fill=\"#fa0\"")
+    assert text.contains("fill-opacity=\".5\"")
+    assert !text.contains("opacity=\"1")
+    assert !text.contains("stroke-width=")
+    assert text.contains("width=\"100\"")
+    assert text.contains("height=\"50\"")
+}
+
+test "svg optimizer rejects invalid utf-8" {
+    let res = try { squish.optimize_svg(b"\xff\xfe<svg/>")? }
+    assert res.is_err()
+}
+
+test "frame_delay_ms clamps tiny browser delays to 100ms" {
+    assert squish.frame_delay_ms(0) == 100
+    assert squish.frame_delay_ms(10) == 100
+    assert squish.frame_delay_ms(40) == 40
+    assert squish.frame_delay_ms(99_000) == 60_000
+}
+
+test "png lossless and lossy optimization shrink synthetic image and keep dimensions" {
+    // 64x64 RGBA with 4 solid colors + transparent border.
+    let pixels: Vec<u8> = Vec.filled(64 * 64 * 4, 0)
+    for y in 0..64u64 {
+        for x in 0..64u64 {
+            let i = (y * 64 + x) * 4
+            if x < 4 || y < 4 {
+                pixels[i] = 123; pixels[i + 1] = 45; pixels[i + 2] = 67; pixels[i + 3] = 0
+            } else {
+                pixels[i] = if x < 32 { 220 } else { 40 }
+                pixels[i + 1] = if y < 32 { 180 } else { 60 }
+                pixels[i + 2] = 140
+                pixels[i + 3] = 255
+            }
+        }
+    }
+    let png = image.png_encode(image.Image { w: 64, h: 64, pixels: move pixels })?
+    assert squish.detect_format(png.view_of()) == .Png
+    let ll = squish.png_optimize(png.view_of(), squish.Settings { lossless: true, effort: 1 })?
+    let dec = image.decode(ll.view_of(), image.Caps.default())?
+    assert dec.w == 64 && dec.h == 64
+    let lo = squish.png_optimize(png.view_of(), squish.Settings { lossless: false, effort: 1, quality: 80 })?
+    assert lo.len() <= png.len()
+}
+
+test "sharpyuv produces valid YUV420 planes" {
+    let w: u64 = 33
+    let h: u64 = 25
+    let rgb: Vec<u8> = Vec.filled(w * h * 3, 0)
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y * w + x) * 3
+            rgb[p] = ((x * 7) % 256).to_u8()
+            rgb[p + 1] = ((y * 9) % 256).to_u8()
+            rgb[p + 2] = (((x + y) * 5) % 256).to_u8()
+        }
+    }
+    let uv_w = (w + 1) / 2
+    let uv_h = (h + 1) / 2
+    let y_out: Vec<u8> = Vec.filled(w * h, 0)
+    let u_out: Vec<u8> = Vec.filled(uv_w * uv_h, 0)
+    let v_out: Vec<u8> = Vec.filled(uv_w * uv_h, 0)
+    squish.sharpyuv_convert(
+        rgb.view_of(), 0, 3, w * 3, w, h,
+        mut y_out.items.slice_mut(0, w * h), w,
+        mut u_out.items.slice_mut(0, uv_w * uv_h),
+        mut v_out.items.slice_mut(0, uv_w * uv_h),
+        uv_w,
+    )
+    // Limited-range BT.601 luma must be within 16..=235.
+    for i in 0..y_out.len() {
+        assert y_out[i] >= 16 && y_out[i] <= 235
+    }
+}
+
+test "imageio AVIF round-trip and JPEG lossy/lossless/orientation" {
+    provide { squish.SquishSys, std.tasks.PoolTasks } {
+        let pixels: Vec<u8> = Vec.filled(128 * 96 * 4, 255)
+        for y in 0..96u64 {
+            for x in 0..128u64 {
+                let p = (y * 128 + x) * 4
+                pixels[p] = (x * 2).to_u8()
+                pixels[p + 1] = (y * 2).to_u8()
+                pixels[p + 2] = ((x + y) % 256).to_u8()
+                pixels[p + 3] = 255
+            }
+        }
+        let raster = squish.Raster { width: 128, height: 96, has_alpha: true, pixels: move pixels, icc: [] }
+        let avif = squish.imageio_encode_avif_bytes(raster, b"", 80)?
+        assert squish.detect_format(avif.view_of()) == .Avif
+        let back = squish.imageio_decode_bytes(avif.view_of())?
+        assert back.width == 128 && back.height == 96
+
+        let jpg = squish.jpeg_encode_raster(raster, squish.Settings { quality: 92, effort: 1 })?
+        assert squish.detect_format(jpg.view_of()) == .Jpeg
+        let jpg_ll = squish.jpeg_optimize(jpg.view_of(), squish.Settings { lossless: true, effort: 1 })?
+        assert squish.detect_format(jpg_ll.view_of()) == .Jpeg
+        let jpg_lo = squish.jpeg_optimize(jpg.view_of(), squish.Settings { lossless: false, quality: 70, effort: 1 })?
+        assert jpg_lo.len() < jpg.len()
+
+        // Resize via engine
+        let resized = squish.optimize_bytes(jpg.view_of(), squish.Settings { max_dimension: 64, quality: 80 })?
+        assert resized.width == 64 && resized.height == 48
+        assert resized.data.is_some()
+    }
+}
+
+test "engine rejects unsupported format gracefully" {
+    provide { squish.SquishSys, std.tasks.PoolTasks } {
+        let res = try { squish.optimize_bytes(b"hello world", squish.Settings {})? }
+        assert res.is_err()
+    }
+}

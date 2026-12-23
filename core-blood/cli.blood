@@ -1,0 +1,524 @@
+/// `squish`: the Squish engine on the command line (pure Blood).
+namespace squish
+
+pub const ENGINE_INFO: str = "blood-image · blood-png-quant · mozjpeg 4 · libwebp · ImageIO AVIF/HEIC · blood-svg · blood-sharpyuv"
+pub const VERSION: str = "1.5.0-blood"
+
+priv const USAGE: str = """
+Usage: squish [options] <files or folders>...
+
+Optimizes PNG, JPEG, WebP, SVG and GIF files (and converts TIFF/BMP) with the Squish Blood engine.
+A file is never made bigger. By default results are written next to each original as
+<name>-squished.<ext>; converted files get the new extension instead.
+
+Options:
+  -q, --quality <1-100>    Quality for lossy encoders (default 80)
+  -l, --lossless           Only pixel-identical optimizations
+  -e, --effort <level>     fast | balanced | max (default balanced)
+  -f, --format <format>    keep | webp | avif | jpeg | png (default keep)
+  -r, --resize <pixels>    Downscale so the longest edge is at most <pixels>
+  -i, --in-place           Replace originals (only when the result is smaller)
+  -o, --out <dir>          Write results into <dir>
+  -s, --suffix <text>      Suffix for copies (default -squished)
+      --keep-metadata      Keep EXIF, XMP and comments
+      --strip-icc          Drop ICC color profiles too
+  -n, --dry-run            Report savings without writing anything
+      --json               Print one JSON object per file
+  -j, --jobs <n>           Files to process in parallel
+  -h, --help               Show this help
+  -V, --version            Show the engine version
+"""
+
+priv struct CliConfig {
+    options: SquishOptions,
+    in_place: bool,
+    out_dir: Option<str>,
+    suffix: str,
+    dry_run: bool,
+    json: bool,
+    jobs: u64,
+    inputs: Vec<str>,
+}
+
+priv fn lowercase(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn file_ext(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' { return "" }
+        if b[i] == '.' {
+            if i + 1 < b.len() {
+                return lowercase(path[i + 1..b.len()].clone())
+            }
+            return ""
+        }
+    }
+    ""
+}
+
+priv fn file_stem(path: str) -> str {
+    let b: [u8] = path
+    let slash: u64 = 0
+    let has_slash = false
+    for i in 0..b.len() {
+        if b[i] == '/' { slash = i + 1; has_slash = true }
+    }
+    let name_start = if has_slash { slash } else { 0 }
+    let dot = b.len()
+    let j = b.len()
+    while j > name_start {
+        j -= 1
+        if b[j] == '.' {
+            dot = j
+            break
+        }
+    }
+    path[name_start..dot].clone()
+}
+
+priv fn file_name(path: str) -> str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 {
+        i -= 1
+        if b[i] == '/' {
+            return path[i + 1..b.len()].clone()
+        }
+    }
+    path.clone()
+}
+
+priv fn file_parent(path: str) -> str {
+    std.path.parent(path) catch { _ => "." }
+}
+
+priv fn is_accepted_ext(ext: str) -> bool {
+    ext == "png" || ext == "jpg" || ext == "jpeg" || ext == "jpe"
+        || ext == "webp" || ext == "svg" || ext == "gif"
+        || ext == "tif" || ext == "tiff" || ext == "bmp"
+        || ext == "heic" || ext == "heif" || ext == "avif"
+}
+
+priv fn ext_matches_format(ext: str, fmt: Format) -> bool {
+    let e = lowercase(ext)
+    match fmt {
+        .Jpeg => e == "jpg" || e == "jpeg" || e == "jpe",
+        other => e == other.extension(),
+    }
+}
+
+priv fn walk_dir(dir: str, suffix: str, mut found: Vec<str>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { _ => return }
+    let paths: Vec<str> = []
+    for e in entries.view_of() {
+        if e.name.starts_with(".") { continue }
+        paths.push(std.path.join(dir, e.name))
+    }
+    paths.sort()
+    for p in paths.view_of() {
+        let name = file_name(p)
+        if name.starts_with(".") { continue }
+        // Try listing to detect subdirectory cleanly.
+        match try { std.sys.Fs.list(p)? } {
+            .Ok(_) => walk_dir(p, suffix, mut found),
+            .Err(_) => {
+                let ext = file_ext(p)
+                let stem = file_stem(p)
+                let ours = suffix.len() > 0 && stem.ends_with(suffix)
+                if is_accepted_ext(ext) && !ours {
+                    found.push(p.clone())
+                }
+            },
+        }
+    }
+}
+
+priv fn collect_files(inputs: [str], suffix: str) -> Vec<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let found: Vec<str> = []
+    for inp in inputs {
+        let exists = std.sys.Fs.exists(inp) catch { _ => false }
+        if !exists {
+            std.sys.Stdio.eprintln("squish: ${inp}: no such file")
+            continue
+        }
+        match try { std.sys.Fs.list(inp)? } {
+            .Ok(_) => walk_dir(inp, suffix, mut found),
+            .Err(_) => found.push(inp.clone()),
+        }
+    }
+    found.sort()
+    // Sort biggest-first so the batch never stalls waiting on one huge file at the end.
+    let sized: Vec<(u64, str)> = Vec.with_capacity(found.len())
+    for p in move found {
+        let sz = match try { std.sys.Fs.lstat(p)? } {
+            .Ok(m) => m.len,
+            .Err(_) => 0,
+        }
+        sized.push((sz, p))
+    }
+    sized.sort_by { a, b =>
+        if a.0 > b.0 { Ordering.Less }
+        else if a.0 < b.0 { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+    let ordered: Vec<str> = Vec.with_capacity(sized.len())
+    for pair in move sized {
+        ordered.push(pair.1)
+    }
+    move ordered
+}
+
+priv fn parse_args(args: [str]) -> Result<Option<CliConfig>, str> needs { SquishSys } {
+    let cfg = CliConfig {
+        options: SquishOptions {
+            quality: 80,
+            lossless: false,
+            strip_metadata: true,
+            keep_color_profile: true,
+            effort: 1,
+            output_format: 0,
+            max_dimension: 0,
+        },
+        in_place: false,
+        out_dir: .None,
+        suffix: "-squished",
+        dry_run: false,
+        json: false,
+        jobs: std.num.max<u64>(1, SquishSys.cpu_count().to_u64()),
+        inputs: [],
+    }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i]
+        i += 1
+        let flag = arg.clone()
+        let inline: Option<str> = .None
+        if arg.starts_with("--") {
+            match try { arg.find("=")? } {
+                .Ok(eq_pos) => {
+                    flag = arg[0..eq_pos].clone()
+                    inline = .Some(arg[eq_pos + 1..arg.len()].clone())
+                },
+                .Err(_) => {},
+            }
+        }
+        if flag == "-h" || flag == "--help" {
+            return .Ok(.None)
+        }
+        if flag == "-V" || flag == "--version" {
+            return .Ok(.None)
+        }
+        if flag == "-l" || flag == "--lossless" {
+            cfg.options.lossless = true
+        } else if flag == "-i" || flag == "--in-place" {
+            cfg.in_place = true
+        } else if flag == "--keep-metadata" {
+            cfg.options.strip_metadata = false
+        } else if flag == "--strip-icc" {
+            cfg.options.keep_color_profile = false
+        } else if flag == "-n" || flag == "--dry-run" {
+            cfg.dry_run = true
+        } else if flag == "--json" {
+            cfg.json = true
+        } else if flag == "--" {
+            while i < args.len() {
+                cfg.inputs.push(args[i].clone())
+                i += 1
+            }
+        } else if flag == "-q" || flag == "--quality"
+            || flag == "-e" || flag == "--effort"
+            || flag == "-f" || flag == "--format"
+            || flag == "-r" || flag == "--resize"
+            || flag == "-o" || flag == "--out"
+            || flag == "-s" || flag == "--suffix"
+            || flag == "-j" || flag == "--jobs"
+        {
+            let val = match move inline {
+                .Some(v) => v,
+                .None => {
+                    if i >= args.len() { return .Err("${flag} needs a value") }
+                    let v = args[i].clone()
+                    i += 1
+                    v
+                },
+            }
+            if flag == "-q" || flag == "--quality" {
+                let q = std.num.parse_u64(val) catch { _ => return .Err("quality must be 1-100") }
+                if q < 1 || q > 100 { return .Err("quality must be 1-100") }
+                cfg.options.quality = q.to_u8()
+            } else if flag == "-e" || flag == "--effort" {
+                if val == "0" || val == "fast" { cfg.options.effort = 0 }
+                else if val == "1" || val == "balanced" { cfg.options.effort = 1 }
+                else if val == "2" || val == "max" || val == "maximum" { cfg.options.effort = 2 }
+                else { return .Err("unknown effort '${val}'") }
+            } else if flag == "-f" || flag == "--format" {
+                let lv = lowercase(val)
+                if lv == "keep" || lv == "original" { cfg.options.output_format = 0 }
+                else if lv == "webp" { cfg.options.output_format = Format.WebP.to_u8() }
+                else if lv == "avif" { cfg.options.output_format = Format.Avif.to_u8() }
+                else if lv == "jpeg" || lv == "jpg" { cfg.options.output_format = Format.Jpeg.to_u8() }
+                else if lv == "png" { cfg.options.output_format = Format.Png.to_u8() }
+                else { return .Err("unknown format '${val}'") }
+            } else if flag == "-r" || flag == "--resize" {
+                let px = std.num.parse_u64(val) catch { _ => return .Err("resize needs a pixel count") }
+                cfg.options.max_dimension = px.to_u32()
+            } else if flag == "-o" || flag == "--out" {
+                cfg.out_dir = .Some(val)
+            } else if flag == "-s" || flag == "--suffix" {
+                cfg.suffix = val
+            } else if flag == "-j" || flag == "--jobs" {
+                let j = std.num.parse_u64(val) catch { _ => return .Err("jobs must be a number") }
+                cfg.jobs = std.num.max<u64>(1, j)
+            }
+        } else if flag.starts_with("-") && flag.len() > 1 {
+            return .Err("unknown option '${flag}'")
+        } else {
+            cfg.inputs.push(arg.clone())
+        }
+    }
+    if cfg.inputs.len() == 0 {
+        return .Err("no files given")
+    }
+    if cfg.in_place && cfg.out_dir is .Some(_) {
+        return .Err("--in-place and --out can't be combined")
+    }
+    .Ok(.Some(move cfg))
+}
+
+priv fn destination_for(file: str, cfg: view CliConfig, converting: bool, target: Format, source_ext: str) -> str {
+    let ext = if converting { target.extension() } else { source_ext }
+    if cfg.in_place && !converting {
+        return file.clone()
+    }
+    let stem = file_stem(file)
+    let dir = match cfg.out_dir {
+        .Some(d) => d.clone(),
+        .None => file_parent(file),
+    }
+    let name = if converting || (cfg.out_dir is .Some(_)) {
+        stem
+    } else {
+        "${stem}${cfg.suffix}"
+    }
+    let full_name = if ext.len() == 0 { name } else { "${name}.${ext}" }
+    std.path.join(dir, full_name)
+}
+
+priv fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 2)
+    out.push_byte('"')
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c < 0x20 { out.push_byte(' ') }
+        else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    out.to_str() ?? "\"\""
+}
+
+priv fn status_name(status: i32) -> str {
+    if status == SQUISH_OK { "optimized" }
+    else if status == SQUISH_ALREADY_OPTIMAL { "already_optimal" }
+    else if status == SQUISH_ERR_UNSUPPORTED { "unsupported" }
+    else { "failed" }
+}
+
+priv fn fmt_bytes(n: i64) -> str {
+    let sign = if n < 0 { "-" } else { "" }
+    let abs = if n < 0 { -n } else { n }
+    if abs >= 1_000_000_000 { "${sign}${abs / 1_000_000_000} GB" }
+    else if abs >= 1_000_000 { "${sign}${abs / 1_000_000}.${(abs % 1_000_000) / 100_000} MB" }
+    else if abs >= 1_000 { "${sign}${abs / 1_000} KB" }
+    else { "${sign}${abs} B" }
+}
+
+priv fn fmt_report(file: str, r: view Report, json: bool) -> str {
+    if json {
+        let msg_json = match r.message {
+            .Some(m) => json_escape(m),
+            .None => "null",
+        }
+        return "{\"file\":${json_escape(file)},\"status\":\"${status_name(r.status)}\",\"input_format\":\"${r.input_format.name()}\",\"output_format\":\"${r.output_format.name()}\",\"width\":${r.width},\"height\":${r.height},\"original_size\":${r.original_size},\"optimized_size\":${r.optimized_size},\"elapsed_ms\":${r.elapsed_ms},\"message\":${msg_json}}\n"
+    }
+    if r.status == SQUISH_OK {
+        let saved = r.original_size.to_i64() - r.optimized_size.to_i64()
+        let note = match r.message {
+            .Some(m) => "  (${m})",
+            .None => "",
+        }
+        let pct_10 = if r.original_size > 0 { (saved * 1000) / r.original_size.to_i64() } else { 0 }
+        let abs_p = if pct_10 < 0 { -pct_10 } else { pct_10 }
+        let dir = if pct_10 >= 0 { "smaller" } else { "larger" }
+        "✓ ${file}  ${fmt_bytes(r.original_size.to_i64())} → ${fmt_bytes(r.optimized_size.to_i64())}  ${abs_p / 10}.${abs_p % 10}% ${dir}${note}\n"
+    } else if r.status == SQUISH_ALREADY_OPTIMAL {
+        "· ${file}  already optimal\n"
+    } else {
+        let msg = r.message ?? "failed"
+        "✗ ${file}  ${msg}\n"
+    }
+}
+
+priv fn process_one(file: str, cfg: view CliConfig, idx: u64) -> Report needs { SquishSys, std.tasks.Tasks, std.sys.Fs } {
+    let target = Format.from_u8(cfg.options.output_format)
+    let src_ext = file_ext(file)
+    let converting = target != .Unknown && !ext_matches_format(src_ext, target)
+    let out_path = if cfg.dry_run {
+        "/tmp/squish-blood-dry-${idx}"
+    } else {
+        destination_for(file, cfg, converting, target, src_ext)
+    }
+    let report = optimize_file(file, out_path, cfg.options)
+    if cfg.dry_run {
+        let _ = try { std.sys.Fs.remove(out_path)? }
+    }
+    report
+}
+
+priv fn worker_batch(
+    files: [str],
+    dsts: [str],
+    opts: SquishOptions,
+    dry: bool,
+    worker_id: u64,
+    workers: u64,
+) -> Vec<(u64, Report)> needs { SquishSys, std.tasks.Tasks, std.sys.Fs } {
+    let out: Vec<(u64, Report)> = []
+    let idx = worker_id
+    while idx < files.len() {
+        let r = optimize_file(files[idx], dsts[idx], opts)
+        if dry {
+            let _ = try { std.sys.Fs.remove(dsts[idx])? }
+        }
+        out.push((idx, move r))
+        idx += workers
+    }
+    move out
+}
+
+pub fn cli_run(args: [str]) -> u8 needs { SquishSys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio } {
+    for a in args {
+        if a == "-h" || a == "--help" {
+            let _ = try { std.sys.Stdio.write_out(USAGE)? }
+            return 0
+        }
+        if a == "-V" || a == "--version" {
+            let _ = try { std.sys.Stdio.write_out("squish ${VERSION} (${ENGINE_INFO})\n")? }
+            return 0
+        }
+    }
+    let cfg = match parse_args(args) {
+        .Ok(.Some(c)) => move c,
+        .Ok(.None) => return 0,
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("squish: ${msg}\n\n${USAGE}")
+            return 2
+        },
+    }
+    let files = collect_files(cfg.inputs.view_of(), cfg.suffix)
+    if files.len() == 0 {
+        std.sys.Stdio.eprintln("squish: no images found")
+        return 2
+    }
+    if cfg.out_dir is .Some(dir) {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            e => {
+                std.sys.Stdio.eprintln("squish: can't create ${dir}: ${e}")
+                return 1
+            },
+        }
+    }
+
+    let total_orig: u64 = 0
+    let total_opt: u64 = 0
+    let failed: u64 = 0
+
+    let workers = std.num.min<u64>(std.num.max<u64>(1, cfg.jobs), files.len())
+    if workers <= 1 || files.len() == 1 {
+        for idx in 0..files.len() {
+            let file = files[idx]
+            let r = process_one(file, cfg, idx)
+            let line = fmt_report(file, r, cfg.json)
+            let _ = try { std.sys.Stdio.write_out(line)? }
+            if r.status == SQUISH_OK || r.status == SQUISH_ALREADY_OPTIMAL {
+                total_orig += r.original_size
+                total_opt += r.optimized_size
+            } else {
+                failed += 1
+            }
+        }
+    } else {
+        let n = files.len()
+        let dsts: Vec<str> = Vec.with_capacity(n)
+        for idx in 0..n {
+            let d = if cfg.dry_run {
+                "/tmp/squish-blood-dry-${idx}"
+            } else {
+                let target = Format.from_u8(cfg.options.output_format)
+                let src_ext = file_ext(files[idx])
+                let converting = target != .Unknown && !ext_matches_format(src_ext, target)
+                destination_for(files[idx], cfg, converting, target, src_ext)
+            }
+            dsts.push(d)
+        }
+        let opts = cfg.options
+        let dry = cfg.dry_run
+        let results: Vec<Report> = Vec.with_capacity(n)
+        for _ in 0..n {
+            results.push(Report.failure(SQUISH_ERR_INTERNAL, "not run"))
+        }
+        let tasks: Vec<std.tasks.Task<Vec<(u64, Report)>, std.tasks.NoError>> = Vec.with_capacity(workers)
+        scope {
+            for wid in 0..workers {
+                tasks.push_linear(fork {
+                    worker_batch(files.view_of(), dsts.view_of(), opts, dry, wid, workers)
+                })
+            }
+            let _ = tasks.drain_with { move task =>
+                if std.tasks.Task.join(move task) is .Ok(batch) {
+                    for pair in move batch {
+                        results[pair.0] = move pair.1
+                    }
+                }
+            }
+        }
+        for idx in 0..n {
+            let r = results[idx]
+            let line = fmt_report(files[idx], r, cfg.json)
+            let _ = try { std.sys.Stdio.write_out(line)? }
+            if r.status == SQUISH_OK || r.status == SQUISH_ALREADY_OPTIMAL {
+                total_orig += r.original_size
+                total_opt += r.optimized_size
+            } else {
+                failed += 1
+            }
+        }
+    }
+
+    if !cfg.json && files.len() > 1 {
+        let saved = total_orig.to_i64() - total_opt.to_i64()
+        let verb = if cfg.dry_run { "Would save" } else { "Saved" }
+        let pct_10 = if total_orig > 0 { (saved * 1000) / total_orig.to_i64() } else { 0 }
+        let abs_p = if pct_10 < 0 { -pct_10 } else { pct_10 }
+        let dir = if pct_10 >= 0 { "smaller" } else { "larger" }
+        let _ = try {
+            std.sys.Stdio.write_out("\n${files.len()} files · ${verb} ${fmt_bytes(saved)} (${abs_p / 10}.${abs_p % 10}% ${dir}) · ${failed} failed\n")?
+        }
+    }
+    if failed > 0 { 1 } else { 0 }
+}

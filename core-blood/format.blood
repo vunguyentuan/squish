@@ -1,0 +1,114 @@
+/// Container sniffing by magic bytes. Extensions lie; headers don't.
+namespace squish
+
+priv fn starts_with(data: [u8], prefix: [u8]) -> bool {
+    if data.len() < prefix.len() { return false }
+    for i in 0..prefix.len() {
+        if data[i] != prefix[i] { return false }
+    }
+    true
+}
+
+priv fn eq4(data: [u8], off: u64, a: u8, b: u8, c: u8, d: u8) -> bool {
+    if off + 4 > data.len() { return false }
+    data[off] == a && data[off + 1] == b && data[off + 2] == c && data[off + 3] == d
+}
+
+pub fn detect_format(data: [u8]) -> Format {
+    if starts_with(data, b"\x89PNG\r\n\x1a\n") { return .Png }
+    if data.len() >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF { return .Jpeg }
+    if data.len() >= 12 && eq4(data, 0, 'R', 'I', 'F', 'F') && eq4(data, 8, 'W', 'E', 'B', 'P') {
+        return .WebP
+    }
+    if starts_with(data, b"GIF87a") || starts_with(data, b"GIF89a") { return .Gif }
+    if starts_with(data, b"II*\x00") || starts_with(data, b"MM\x00*") { return .Tiff }
+    if data.len() > 26 && data[0] == 'B' && data[1] == 'M' { return .Bmp }
+    if data.len() >= 12 && eq4(data, 4, 'f', 't', 'y', 'p') {
+        if eq4(data, 8, 'a', 'v', 'i', 'f') || eq4(data, 8, 'a', 'v', 'i', 's') {
+            return .Avif
+        }
+        if eq4(data, 8, 'h', 'e', 'i', 'c') || eq4(data, 8, 'h', 'e', 'i', 'x')
+            || eq4(data, 8, 'h', 'e', 'v', 'c') || eq4(data, 8, 'h', 'e', 'i', 'm')
+            || eq4(data, 8, 'h', 'e', 'i', 's') || eq4(data, 8, 'm', 'i', 'f', '1')
+            || eq4(data, 8, 'm', 's', 'f', '1')
+        {
+            return .Heic
+        }
+        return .Unknown
+    }
+    if looks_like_svg(data) { return .Svg }
+    .Unknown
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn looks_like_svg(data: [u8]) -> bool {
+    let limit = std.num.min<u64>(data.len(), 4096)
+    if limit < 4 { return false }
+    let i: u64 = 0
+    // Skip UTF-8 BOM if present.
+    if limit >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        i = 3
+    }
+    while i < limit && is_ascii_ws(data[i]) {
+        i += 1
+    }
+    if i >= limit || data[i] != '<' { return false }
+    // Search for "<svg" within the first 4096 bytes.
+    let needle = b"<svg"
+    if limit < i + needle.len() { return false }
+    let end = limit - needle.len() + 1
+    for p in i..end {
+        if data[p] == '<' && data[p + 1] == 's' && data[p + 2] == 'v' && data[p + 3] == 'g' {
+            return true
+        }
+    }
+    false
+}
+
+/// PNG with an `acTL` chunk before the first `IDAT` is an APNG.
+pub fn is_animated_png(data: [u8]) -> bool {
+    if data.len() < 16 { return false }
+    let pos: u64 = 8
+    while pos + 8 <= data.len() {
+        let len = std.bytes.load_u32_be(data, pos).to_u64()
+        let is_actl = eq4(data, pos + 4, 'a', 'c', 'T', 'L')
+        if is_actl { return true }
+        let is_idat = eq4(data, pos + 4, 'I', 'D', 'A', 'T')
+        if is_idat { return false }
+        let body_start = pos + 8
+        if len > data.len() - body_start { return false }
+        let next = body_start + len + 4
+        if next <= pos || next > data.len() { return false }
+        pos = next
+    }
+    false
+}
+
+priv fn riff_has_chunk(data: [u8], a: u8, b: u8, c: u8, d: u8) -> bool {
+    if data.len() < 20 { return false }
+    let pos: u64 = 12
+    while pos + 8 <= data.len() {
+        if eq4(data, pos, a, b, c, d) { return true }
+        let len = std.bytes.load_u32_le(data, pos + 4).to_u64()
+        let body_start = pos + 8
+        if len > data.len() - body_start { return false }
+        let pad = len & 1
+        let next = body_start + len + pad
+        if next <= pos { return false }
+        pos = next
+    }
+    false
+}
+
+/// Animated WebP files carry an `ANIM` chunk inside the RIFF container.
+pub fn is_animated_webp(data: [u8]) -> bool {
+    riff_has_chunk(data, 'A', 'N', 'I', 'M')
+}
+
+/// True when the WebP bitstream is VP8L (lossless).
+pub fn is_lossless_webp(data: [u8]) -> bool {
+    riff_has_chunk(data, 'V', 'P', '8', 'L')
+}

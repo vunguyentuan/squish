@@ -1,0 +1,200 @@
+/// Core types, status codes, settings, and result structures for Squish.
+namespace squish
+
+pub const SQUISH_OK: i32 = 0
+pub const SQUISH_ALREADY_OPTIMAL: i32 = 1
+pub const SQUISH_ERR_IO: i32 = -1
+pub const SQUISH_ERR_UNSUPPORTED: i32 = -2
+pub const SQUISH_ERR_DECODE: i32 = -3
+pub const SQUISH_ERR_ENCODE: i32 = -4
+pub const SQUISH_ERR_INTERNAL: i32 = -5
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Unknown,
+    Png,
+    Jpeg,
+    WebP,
+    Avif,
+    Svg,
+    Gif,
+    Tiff,
+    Bmp,
+    Heic,
+}
+
+pub fn Format.to_u8(f: Format) -> u8 {
+    match f {
+        .Unknown => 0,
+        .Png => 1,
+        .Jpeg => 2,
+        .WebP => 3,
+        .Avif => 4,
+        .Svg => 5,
+        .Gif => 6,
+        .Tiff => 7,
+        .Bmp => 8,
+        .Heic => 9,
+    }
+}
+
+pub fn Format.from_u8(v: u8) -> Format {
+    match v {
+        1 => .Png,
+        2 => .Jpeg,
+        3 => .WebP,
+        4 => .Avif,
+        5 => .Svg,
+        6 => .Gif,
+        7 => .Tiff,
+        8 => .Bmp,
+        9 => .Heic,
+        _ => .Unknown,
+    }
+}
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Unknown => "unknown",
+        .Png => "PNG",
+        .Jpeg => "JPEG",
+        .WebP => "WebP",
+        .Avif => "AVIF",
+        .Svg => "SVG",
+        .Gif => "GIF",
+        .Tiff => "TIFF",
+        .Bmp => "BMP",
+        .Heic => "HEIC",
+    }
+}
+
+pub fn Format.extension(f: Format) -> str {
+    match f {
+        .Jpeg => "jpg",
+        .Png => "png",
+        .WebP => "webp",
+        .Avif => "avif",
+        _ => "",
+    }
+}
+
+@derive(Copy)
+pub struct Settings {
+    pub quality: u8 = 80,
+    pub lossless: bool = false,
+    pub strip_metadata: bool = true,
+    pub keep_color_profile: bool = true,
+    /// 0 = fast, 1 = balanced, 2 = maximum.
+    pub effort: u8 = 1,
+    /// `Format.Unknown` keeps the source format.
+    pub target: Format = .Unknown,
+    /// Longest edge in pixels; 0 keeps the size.
+    pub max_dimension: u32 = 0,
+}
+
+@derive(Eq, Show)
+pub enum EngineError {
+    Io { msg: str },
+    Unsupported { msg: str },
+    Decode { msg: str },
+    Encode { msg: str },
+}
+
+pub fn EngineError.status(e: EngineError) -> i32 {
+    match e {
+        .Io { .. } => SQUISH_ERR_IO,
+        .Unsupported { .. } => SQUISH_ERR_UNSUPPORTED,
+        .Decode { .. } => SQUISH_ERR_DECODE,
+        .Encode { .. } => SQUISH_ERR_ENCODE,
+    }
+}
+
+pub fn EngineError.message(e: EngineError) -> str {
+    match e {
+        .Io { msg } => msg.clone(),
+        .Unsupported { msg } => msg.clone(),
+        .Decode { msg } => msg.clone(),
+        .Encode { msg } => msg.clone(),
+    }
+}
+
+/// Tightly packed 8-bit RGB (has_alpha=false, 3 bytes/px) or straight RGBA (has_alpha=true, 4 bytes/px).
+pub struct Raster {
+    pub width: u32,
+    pub height: u32,
+    pub has_alpha: bool,
+    pub pixels: Vec<u8>,
+    pub icc: Vec<u8>,
+}
+
+pub struct Outcome {
+    /// None when the original is already as small as we can make it.
+    pub data: Option<Vec<u8>>,
+    pub input_format: Format,
+    pub output_format: Format,
+    pub width: u32,
+    pub height: u32,
+    pub note: Option<str>,
+}
+
+pub struct Report {
+    pub status: i32,
+    pub input_format: Format,
+    pub output_format: Format,
+    pub width: u32,
+    pub height: u32,
+    pub original_size: u64,
+    pub optimized_size: u64,
+    pub elapsed_ms: u64,
+    pub message: Option<str>,
+}
+
+pub fn Report.failure(status: i32, msg: str) -> Report {
+    Report {
+        status,
+        input_format: .Unknown,
+        output_format: .Unknown,
+        width: 0,
+        height: 0,
+        original_size: 0,
+        optimized_size: 0,
+        elapsed_ms: 0,
+        message: .Some(msg.clone()),
+    }
+}
+
+/// C-ABI matching `SquishOptions` in `core/include/squish_core.h`.
+@repr(C)
+@derive(Copy)
+pub struct SquishOptions {
+    pub quality: u8,
+    pub lossless: bool,
+    pub strip_metadata: bool,
+    pub keep_color_profile: bool,
+    pub effort: u8,
+    pub output_format: u8,
+    pub max_dimension: u32,
+}
+
+/// C-ABI matching `SquishResult` in `core/include/squish_core.h`.
+@repr(C)
+@derive(Copy)
+pub struct SquishResult {
+    pub status: i32,
+    pub input_format: u8,
+    pub output_format: u8,
+    pub width: u32,
+    pub height: u32,
+    pub original_size: u64,
+    pub optimized_size: u64,
+    pub elapsed_ms: u64,
+    pub message: u64,
+}
+
+pub fn clamp_quality(q: u8) -> u8 {
+    if q < 1 { 1 } else if q > 100 { 100 } else { q }
+}
+
+pub fn clamp_effort(e: u8) -> u8 {
+    if e > 2 { 2 } else { e }
+}

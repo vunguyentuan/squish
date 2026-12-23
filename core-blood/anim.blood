@@ -1,0 +1,100 @@
+/// Animated GIF -> animated WebP: frames decoded by pure-Blood `pkg/image`,
+/// resized by `pkg/image`, encoded by libwebp's `WebPAnimEncoder`.
+namespace squish
+
+pub struct Animation {
+    pub data: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Browsers play GIF delays of 10 ms or less at 100 ms; keep that timing.
+pub fn frame_delay_ms(ms: u32) -> i32 {
+    if ms <= 10 {
+        100
+    } else if ms > 60_000 {
+        60_000
+    } else {
+        ms.to_i32()
+    }
+}
+
+/// Returns true if the GIF contains at least 2 animation frames.
+pub fn is_animated_gif(data: [u8]) -> bool {
+    let reader = image.gif_open(data, image.Caps.default()) catch {
+        _ => return false
+    }
+    let count: u32 = 0
+    while count < 2 {
+        match image.gif_next(data, mut reader) catch { _ => return false } {
+            .Some(_) => count += 1,
+            .None => break,
+        }
+    }
+    count > 1
+}
+
+pub fn gif_to_webp(data: [u8], settings: Settings) -> Animation needs { SquishSys } fails { EngineError } {
+    let reader = image.gif_open(data, image.Caps.default()) catch {
+        _ => fail EngineError.Decode { msg: "Failed to open GIF animation" }
+    }
+    let src_w = reader.frame.w
+    let src_h = reader.frame.h
+    let (dst_w, dst_h) = match resize_fit(src_w, src_h, settings.max_dimension) {
+        .Some(sz) => sz,
+        .None => (src_w, src_h),
+    }
+    let method: i32 = match clamp_effort(settings.effort) {
+        0 => 2,
+        1 => 4,
+        _ => 6,
+    }
+    let quality: f32 = if settings.lossless { 75.0f32 } else { clamp_quality(settings.quality).to_f32() }
+    let anim = SquishSys.webp_anim_new(
+        dst_w,
+        dst_h,
+        if settings.lossless { 1 } else { 0 },
+        quality,
+        method,
+        if settings.effort >= 2 { 1 } else { 0 },
+    )
+    if anim == 0 {
+        fail EngineError.Encode { msg: "libwebp: couldn't create the animation encoder" }
+    }
+    defer SquishSys.webp_anim_free(anim)
+
+    let timestamp: i32 = 0
+    let need_resize = dst_w != src_w || dst_h != src_h
+    while true {
+        let next = image.gif_next(data, mut reader) catch {
+            _ => fail EngineError.Decode { msg: "Failed to decode GIF frame" }
+        }
+        let .Some(frame) = next else { break }
+        let rc = if need_resize {
+            let resized = image.resize(reader.frame, dst_w, dst_h) catch {
+                _ => fail EngineError.Encode { msg: "Failed to resize GIF frame" }
+            }
+            SquishSys.webp_anim_add(anim, resized.pixels.view_of(), timestamp)
+        } else {
+            SquishSys.webp_anim_add(anim, reader.frame.pixels.view_of(), timestamp)
+        }
+        if rc != 0 {
+            fail EngineError.Encode { msg: "libwebp: failed to add animation frame" }
+        }
+        let delay = frame_delay_ms(frame.delay_ms)
+        timestamp = timestamp.saturating_add(delay)
+    }
+
+    let tok: u64 = 0
+    let len: u64 = 0
+    let frc = SquishSys.webp_anim_finish(anim, timestamp, mut tok, mut len)
+    if frc != 0 || tok == 0 {
+        if tok != 0 { SquishSys.tok_free(tok) }
+        fail EngineError.Encode { msg: "libwebp: failed to finish animation" }
+    }
+    Animation {
+        data: take_tok(tok, len),
+        width: dst_w,
+        height: dst_h,
+    }
+}
